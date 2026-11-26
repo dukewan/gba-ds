@@ -103,6 +103,11 @@ static void* stderr_reader(void* arg) {
 }
 
 static void stderr_to_log(void) {
+#ifndef __ANDROID__
+	/* a desktop frontend's stderr is its own (its log callback may write there: read back here, it filled the
+	 * pipe and every thread that logs stood still) — GBA DS's lines go where the frontend's do */
+	return;
+#endif
 	static bool done;
 	int fds[2];
 	if (done || pipe(fds) != 0) return;

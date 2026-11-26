@@ -27,5 +27,11 @@ target_compile_options(gbads_libretro PRIVATE ${MGBA_DEFINES} -Wall -Wno-unused-
 target_compile_definitions(gbads_libretro PRIVATE GBADS_VERSION="1.5.6-youdian" GBADS_LIBRETRO)
 target_include_directories(gbads_libretro PRIVATE "${MGBA_SRC}/include" "${MGBA_BUILD}/include" "${MGBA_SRC}/src/platform/libretro"
 	"${ROOT}/deps/SDL2/include" "${ROOT}/src" "${WEBP}")
-target_link_libraries(gbads_libretro PRIVATE mgba z log m)
-target_link_options(gbads_libretro PRIVATE -Wl,--no-undefined -Wl,--error-limit=0)
+if(APPLE)
+	# 游典's desktop App (a Mac): gbads_libretro.dylib — no Android log library, Apple's linker.
+	set_target_properties(gbads_libretro PROPERTIES SUFFIX ".dylib")
+	target_link_libraries(gbads_libretro PRIVATE mgba z m "-framework CoreFoundation")
+else()
+	target_link_libraries(gbads_libretro PRIVATE mgba z log m)
+	target_link_options(gbads_libretro PRIVATE -Wl,--no-undefined -Wl,--error-limit=0)
+endif()

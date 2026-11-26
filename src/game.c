@@ -39,6 +39,9 @@ extern void web_sleep(unsigned ms) __attribute__((import_module("env"), import_n
 #include <sys/syscall.h>
 #include <unistd.h>
 #endif
+#ifdef __APPLE__
+#include <unistd.h>
+#endif
 
 /* Times the game thread was taken off its core (involuntary context
  * switches): another thread got it, so the frame ran late through no work
