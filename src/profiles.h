@@ -136,6 +136,10 @@ typedef struct MapProfile {
 	 * the last map at full brightness: their captures also fail briefly
 	 * during room transitions. */
 	bool dimWhenUnavailable;
+	/* The game's own map screen up on the live game (mem matches): the held
+	 * map dimmed on the second screen, not the same picture twice side by
+	 * side (游典: Metroid Fusion's pause map on both screens, 「上下屏同一张地图」). */
+	bool dimWhileOwnMap;
 	/* No map yet: the game is listed and the second screen shows its logo,
 	 * but nothing is captured. */
 	bool logoOnly;

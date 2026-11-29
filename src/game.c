@@ -986,6 +986,8 @@ static bool stillValid;
 /* The map button did nothing at the last attempt (A Link to the Past indoors
  * without a map): keep showing the last map, dimmed. */
 static bool mapInactive;
+/* the game's own map up (its profile's dimWhileOwnMap): the held one dimmed */
+static bool ownMapUp;
 static bool logoOnly; /* the game has a profile but no map: logo on the second screen */
 static const MapProfile* snapProf; /* logo-only game with screens copied to the second screen */
 static const MapProfile* tallProf; /* logo-only game with a table over both screens (profile.tall) */
@@ -6746,6 +6748,7 @@ static bool update_still(void) {
  * kept on its own) */
 static void map_show_new(bool fresh) {
 	mapInactive = false;
+	ownMapUp = false;
 	if (fresh && hudProf && hudProf->hud.held.over.x1 && mapRes.frames[0] && mapRes.w * mapRes.h <= GBA_W * GBA_H) {
 		/* hud.held.over: the number, laid over the held picture */
 		heldNumW = mapRes.w, heldNumH = mapRes.h;
@@ -7384,7 +7387,7 @@ static void draw_game(void) {
 		}
 		/* whatever this screen shows: map, HUD, logo or nothing */
 		if (overlay_on(s)) draw_overlay(s, 1);
-		if (!hudShown && mapShownIdx >= 0 && mapInactive && !logoForced) {
+		if (!hudShown && mapShownIdx >= 0 && (mapInactive || ownMapUp) && !logoForced) {
 			ui_dim(s, 120);
 		}
 	}
@@ -7746,6 +7749,7 @@ static void ss_setup(const char* rom, const char* code) {
 	mapShownIdx = -1;
 	stillValid = false;
 	mapInactive = false;
+	ownMapUp = false;
 	singleShowsMap = false;
 	logoOnly = false;
 	snapProf = NULL;
@@ -9148,6 +9152,7 @@ static enum GameExit game_run_inner(Config* c, const char* rom, bool fromLibrary
 				/* quit to the title: the map belongs to the old session */
 				mapShownIdx = -1;
 				mapInactive = false;
+	ownMapUp = false;
 				forceMap = true;
 				/* (always logged: what sends the second screen back to the logo) */
 				fprintf(stderr, "frame %llu: second screen back to the logo (the profile's menu probes matched)\n", (unsigned long long) frameCount);
@@ -9193,6 +9198,15 @@ static enum GameExit game_run_inner(Config* c, const char* rom, bool fromLibrary
 					sinceMapRequest = 0;
 					lastRoomKey = rk;
 					forceMap = false;
+				}
+			}
+			{
+				const MapProfile* op = mapcap_profile(mc);
+				bool up = op && op->dimWhileOwnMap && op->mem[0].addr && mapShownIdx >= 0 && memprobes_match(op->mem, 4, &emu);
+				if (up != ownMapUp) {
+					ownMapUp = up;
+					fprintf(stderr, "frame %llu: the game's own map %s, the second screen %s\n", (unsigned long long) frameCount,
+					        up ? "up" : "closed", up ? "dimmed" : "lit again");
 				}
 			}
 			bool fresh = mapcap_poll(mc, mapRes.serial, &mapRes);

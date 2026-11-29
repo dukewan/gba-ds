@@ -8441,6 +8441,7 @@ static const MapProfile profiles[] = {
 	{
 		.codes = { "AMTE" },
 		.title = "Metroid Fusion",
+		.dimWhileOwnMap = true,
 		.open = { { K_START, 4 } },
 		.settleMax = 180, .stableFrames = 3, .maxDiff = 640,
 		.crop_x = 0, .crop_y = 0, .crop_w = 240, .crop_h = 160,
