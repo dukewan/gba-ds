@@ -46,6 +46,11 @@ bool lr_open(const char* rom, const char* stateDir) {
 	unsigned bc = (unsigned) strtoul(cfg->borderColor, NULL, 16);
 	borderColor = (SDL_Color) { (bc >> 16) & 0xFF, (bc >> 8) & 0xFF, bc & 0xFF, 255 };
 	lrLogoGen = logo_generation();
+	/* The last game's logo pictures go with it (the core stays loaded between games): kept, a game without a
+	 * logo of its own showed the one before's on the second screen until its own was extracted */
+	ui_free_image(logoTex);
+	ui_free_image(logoCanvasTex);
+	logoW = logoH = 0;
 	logoSub = 1;
 	{
 		void lr_take_logo(const Config* c, const char* code); /* (libretro/shim.c) */
@@ -73,6 +78,8 @@ void lr_state_loaded(void) {
 
 void lr_close(void) {
 	twin_close();
+	ui_free_image(logoTex);
+	ui_free_image(logoCanvasTex);
 	if (mc) mapcap_destroy(mc);
 	mc = NULL;
 	emu_close(&emu);

@@ -183,7 +183,10 @@ void lr_take_logo(const Config* c, const char* code) {
 	own_path(c, code, to, sizeof(to));
 	snprintf(dir, sizeof(dir), "%s/logos", c->stateDir);
 	mkdirs(dir);
+	/* None handed over this time: the frontend has no logo for this game, so an own logo kept from an
+	 * earlier game with the same code (a hack or translation of it) isn't this one's — the extracted one then */
 	if (file_exists(from)) rename(from, to);
+	else remove(to);
 }
 
 bool ui_load_logo(const Config* c, const char* rom, const char* code, SDL_Texture* tex[2], int* w, int* h, bool* pixelArt) {
