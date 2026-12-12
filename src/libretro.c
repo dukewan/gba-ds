@@ -259,6 +259,33 @@ static void core_logo_free(LogoPic* p) { (void) p; } /* (kept until the game is 
 static void core_idle_picture(void) {
 	free(idlePx);
 	idleKind = second_idle_picture(&idlePx, &idleW, &idleH, &idleSub);
+	/* (游典) a picture at more than 2 pixels a GBA pixel (the app's logo, ~800 wide: 4 or 5) to the half's 2, each
+	 * pixel the average of its area: core_draw puts the idle picture at 2 / sub, whole steps only (0 drew nothing) */
+	if (idlePx && idleSub > 2 && idleW > 0 && idleH > 0) {
+		int w = GBA_W * 2, h = GBA_H * 2;
+		uint32_t* out = malloc((size_t) w * h * 4);
+		if (out) {
+			for (int y = 0; y < h; ++y) {
+				int y0 = y * idleH / h, y1 = (y + 1) * idleH / h;
+				if (y1 <= y0) y1 = y0 + 1;
+				for (int x = 0; x < w; ++x) {
+					int x0 = x * idleW / w, x1 = (x + 1) * idleW / w;
+					if (x1 <= x0) x1 = x0 + 1;
+					uint32_t sum[4] = { 0 }, n = 0;
+					for (int sy = y0; sy < y1; ++sy)
+						for (int sx = x0; sx < x1; ++sx, ++n) {
+							uint32_t p = idlePx[(size_t) sy * idleW + sx];
+							for (int c = 0; c < 4; ++c) sum[c] += p >> (c * 8) & 0xFF;
+						}
+					uint32_t q = 0;
+					for (int c = 0; c < 4; ++c) q |= (sum[c] / n) << (c * 8);
+					out[(size_t) y * w + x] = q;
+				}
+			}
+			free(idlePx);
+			idlePx = out, idleW = w, idleH = h, idleSub = 2;
+		}
+	}
 }
 
 static int make_dir(const char* path) {
@@ -294,7 +321,10 @@ static void core_logo_start(void) {
 	else remove(own);
 	if (!stat(own, &st)) {
 		snprintf(logoPng, sizeof(logoPng), "%s", own);
-		if ((logoShown = core_logo_decode())) return;
+		logoShown = core_logo_decode();
+		core_log(RETRO_LOG_INFO, "GBA DS: the app's logo (%lld bytes): %s %dx%d, %d a GBA pixel\n", (long long) st.st_size,
+			logoShown ? "shown" : "not decoded", logoW, logoH, logoSub);
+		if (logoShown) return;
 		remove(own);
 	}
 	logo_cache_path(cfg.stateDir, emu.gameCode, emu.romCrc, emu.fileCrc, logoPng, sizeof(logoPng));
