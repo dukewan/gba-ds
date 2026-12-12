@@ -57,6 +57,9 @@ extern void web_sleep(unsigned ms) __attribute__((import_module("env"), import_n
 #include "host.h"
 #include <3ds/synchronization.h>
 #endif
+#ifdef __APPLE__
+#include <unistd.h>
+#endif
 
 /* Times the game thread was taken off its core (involuntary context
  * switches): another thread got it, so the frame ran late through no work
@@ -8198,3 +8201,8 @@ static enum GameExit game_run_inner(Config* c, const char* rom, bool fromLibrary
 	trace("game exit: done, %s", exitTo == GAME_QUIT_APP ? "closing the app" : "back to the game list");
 	return exitTo;
 }
+
+#ifdef GBADS_LIBRETRO
+/* 游典's libretro core: the frame loop's second-screen part, with game.c's own state */
+#include "../libretro/lr_game.inc"
+#endif

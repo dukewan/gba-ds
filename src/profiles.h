@@ -219,6 +219,10 @@ typedef struct MapProfile {
 	 * the last map at full brightness: their captures also fail briefly
 	 * during room transitions. */
 	bool dimWhenUnavailable;
+	/* The game's own map screen up on the live game (mem matches): the held
+	 * map dimmed on the second screen, not the same picture twice side by
+	 * side (游典: Metroid Fusion's pause map on both screens, 「上下屏同一张地图」). */
+	bool dimWhileOwnMap;
 	/* No map yet: the game is listed and the second screen shows its logo,
 	 * but nothing is captured. */
 	bool logoOnly;
@@ -1136,6 +1140,25 @@ const MapProfile* profile_find(const char* gameCode);
 const MapProfile* profile_find_stable(const char* gameCode);
 /* The logo recipe for this ROM file (its CRC32): a romhack's own, or the profile's */
 const LogoSpec* profile_logo_spec(const MapProfile* p, uint32_t crc);
+/* (游典) Golden Sun 1 / 2's second screen: how many Status pages (a party member each, the game's order)
+ * the last walking-about pictures have; 0 when the pictures are a battle's or none were taken. */
+int profile_gs_status_pages(void);
+/* (游典) Final Fantasy Tactics Advance's turn order page: the list row (from 0) at (x, y) on it, -1 between
+ * rows, -2 if the page shown isn't the turn order; the map's UI state (1 nothing open, 3 the list); whether
+ * it's the player's turn with nothing open on the battle map, in the turn the page's list was taken in. */
+int profile_ft_turn_entry(int x, int y);
+int profile_ft_ui(Emu* e);
+bool profile_ft_turn_ready(Emu* e);
+/* (游典) Fire Emblem's second-screen pages as last composed: what page idx is (FE_PAGE_*) and, on the
+ * unit list's, its six rows' units (their data's addresses; 0 an empty row) from the top. */
+#define FE_LIST_ROWS 6
+enum { FE_PAGE_NONE, FE_PAGE_STATUS, FE_PAGE_LIST };
+int profile_fe_page(int idx, uint32_t units[FE_LIST_ROWS]);
+/* Fire Emblem on the player's phase with its map cursor free and nothing else under way (no menu,
+ * status, event, banner or fight): *cursor the cursor's address (x, y: 16 bits each; then the
+ * cursor's previous place, where it's going and where it's drawn, in pixels), *unitXY where a unit's
+ * x, y bytes are in its data. */
+bool profile_fe_idle(Emu* e, uint32_t* cursor, int* unitXY);
 /* Applies p's romPatch list (all of it, or nothing if any part doesn't
  * match); true if there was one and it went in. */
 bool profile_patch_rom(const MapProfile* p, Emu* e);
@@ -1196,5 +1219,8 @@ bool memprobes_match(const MemProbe* list, int n, Emu* e);
 /* the profile's virt (set when a game's map capture starts): MemProbe
  * addresses from 0xF0000000 */
 extern uint32_t (*memprobe_virtual)(Emu* e, uint32_t addr);
+/* 下屏页面 (the libretro option gbads_pages): 1 a game whose pause screen has several pages (The Minish
+ * Cap) keeps its map on the second screen once it has one, 0 its pages in turn */
+extern volatile int gbads_mapOnly;
 
 #endif

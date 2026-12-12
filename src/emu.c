@@ -37,10 +37,15 @@
 #include <strings.h>
 #include <fcntl.h>
 
+/* (counted: 游典's core takes many in a row while the pinball table's copies run as a sign their code
+ * was patched in the wrong places, a romhack's, and closes them; and only some of a flood are logged) */
+volatile unsigned emu_log_errors;
 static void quiet_log(struct mLogger* l, int cat, enum mLogLevel level, const char* fmt, va_list args) {
 	(void) l;
 	(void) cat;
 	if (level & (mLOG_FATAL | mLOG_ERROR)) {
+		unsigned n = ++emu_log_errors;
+		if (n > 20 && n % 1000) return;
 		vfprintf(stderr, fmt, args);
 		fputc('\n', stderr);
 	}
@@ -57,6 +62,7 @@ static struct mLogger quietLogger = { .log = quiet_log };
  * Linux too since v1.5.3 (issue #50): on ROCKNIX an SD card, or the merged
  * /storage/roms folder, can hold an fsync just as long. */
 #include <unistd.h>
+#include <sys/stat.h>
 #if defined(__ANDROID__) && !defined(GBADS_LIBRETRO)
 #include "android.h"
 #endif
@@ -998,6 +1004,40 @@ bool emu_state_load(Emu* e, const void* buf) {
 	wide_resync(e);
 	return ok;
 }
+
+#ifdef GBADS_LIBRETRO
+/* 游典's libretro core: states as mGBA's own libretro core makes them (mCoreSaveStateNamed, the save
+ * data and the clock in it), so a game's states go between the two cores */
+size_t emu_state_named_size(Emu* e) {
+	struct VFile* vf = VFileMemChunk(NULL, 0);
+	mCoreSaveStateNamed(e->core, vf, SAVESTATE_SAVEDATA | SAVESTATE_RTC);
+	size_t n = (size_t) vf->size(vf);
+	vf->close(vf);
+	return n;
+}
+
+bool emu_state_named_save(Emu* e, void* buf, size_t size) {
+	struct VFile* vf = VFileMemChunk(NULL, 0);
+	mCoreSaveStateNamed(e->core, vf, SAVESTATE_SAVEDATA | SAVESTATE_RTC);
+	ssize_t n = vf->size(vf);
+	bool ok = (ssize_t) size >= n;
+	if (ok) {
+		vf->seek(vf, 0, SEEK_SET);
+		vf->read(vf, buf, (size_t) n);
+	}
+	vf->close(vf);
+	return ok;
+}
+
+bool emu_state_named_load(Emu* e, const void* buf, size_t size) {
+	struct VFile* vf = VFileFromConstMemory(buf, size);
+	bool ok = mCoreLoadStateNamed(e->core, vf, SAVESTATE_RTC);
+	vf->close(vf);
+	rtc_pin(e);
+	split_resync(e);
+	return ok;
+}
+#endif
 
 /* ------------------------------------------------------------ rewind */
 

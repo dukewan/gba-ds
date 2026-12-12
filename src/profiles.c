@@ -1,5 +1,6 @@
 #include "profiles.h"
 #include "mapcap.h"
+#include "poke.h"
 
 #ifndef GBADS_ARMGBA
 #include <mgba/core/core.h>
@@ -1523,6 +1524,8 @@ static uint32_t ft_blend(uint32_t top, uint32_t under, int eva, int evb) {
 	}
 	return o;
 }
+/* (游典) the turn order's entries on the picture as last laid out: x0, y0, x1, y1 (list row k, from 0) */
+static volatile int ftEntry[8][4], ftEntryN;
 static bool ft_turn_layout(uint32_t* o, int w, int h, const uint32_t* lb2, const uint32_t* lb3, int lw, int lh,
                            const uint32_t* wb2, const uint32_t* wb3, int aw, int ah) {
 	/* the list: its lettering in bands (the bar, an entry a band, the line) */
@@ -1631,6 +1634,15 @@ static bool ft_turn_layout(uint32_t* o, int w, int h, const uint32_t* lb2, const
 		}
 	}
 	/* the Laws, without their empty fields */
+	/* (游典) each entry's place on the picture, for a tap on it (touch_more.c) */
+	ftEntryN = 0;
+	for (int k = 0; k < n && k < 8; ++k) {
+		int col = k >= nL, row = k - col * nL;
+		ftEntry[k][0] = ox + col * colW, ftEntry[k][1] = top + p0 + row * sh;
+		ftEntry[k][2] = ftEntry[k][0] + colW - 1, ftEntry[k][3] = ftEntry[k][1] + sh - 1;
+		ftEntryN = k + 1;
+		if (getenv("GBADS_DEBUG")) fprintf(stderr, "ft turn order row %d: %d,%d - %d,%d\n", k + 1, ftEntry[k][0], ftEntry[k][1], ftEntry[k][2], ftEntry[k][3]);
+	}
 	int lx = (w - aw) / 2, ly = top + H + gap;
 	for (int i = 0; i < nRows; ++i) {
 		int y = rowsOf[i], r = -1;
@@ -1654,6 +1666,10 @@ static int ftWw[2], ftWh[2];
 static uint32_t ftTurnRec, ftTurnSig;
 static bool ftTurnTaken;
 static unsigned ftTurnN; /* (turns noticed since the world map, for GBADS_DEBUG) */
+/* (游典) whether the picture shown is the turn order (not a Status), and the turn its list was taken in
+ * (the active unit's record and ft_turn_sig): a tap on it is for that turn's list only (touch_more.c) */
+static volatile bool ftShowsTurn;
+static volatile uint32_t ftListRec, ftListSig;
 /* FT-9's screen from the turn order and the Laws as last taken */
 static void ft_draw_turn(uint32_t* o, int w, int h) {
 	uint32_t (*win)[GBA_W * GBA_H] = ftWinGet(), (*win3)[GBA_W * GBA_H] = ftWin3Get();
@@ -1661,6 +1677,7 @@ static void ft_draw_turn(uint32_t* o, int w, int h) {
 	for (int i = 0; i < w * h; ++i) o[i] = SCREEN_GREY;
 	if (!win || !win3) return; /* (no memory for them: issue #140) */
 	if (ww[0] && ft_turn_layout(o, w, h, win[0], win3[0], ww[0], wh[0], ww[1] ? win[1] : NULL, ww[1] ? win3[1] : NULL, ww[1], ww[1] ? wh[1] : 0)) return;
+	ftEntryN = 0; /* (no entries to tap) */
 	/* (else as before: the Laws above the list, its last rows off the
 	 * bottom) */
 	for (int y = 0; y < wh[1] && ww[1]; ++y) {
@@ -1694,6 +1711,7 @@ static const char* ft_compose(Emu* s, const void* state, uint32_t* const* out, i
 	emu_frame(s, 0);
 	if (ft_world(s)) {
 		ftWw[0] = ftWw[1] = 0; /* (a battle's turn order isn't the next one's) */
+		ftShowsTurn = false, ftEntryN = 0;
 		ftTurnRec = 0, ftTurnN = 0;
 		/* no checkerboard yet (FT-14): taken from the Party screen; the
 		 * Laws aren't drawn until it is (the logo or the last picture
@@ -1730,6 +1748,7 @@ static const char* ft_compose(Emu* s, const void* state, uint32_t* const* out, i
 		if (!ww[0] && !ww[1]) return "not your turn";
 		*nOut = 1;
 		ft_draw_turn(out[0], w, h);
+		ftShowsTurn = true;
 		return NULL;
 	}
 	if (!ft_virt(s, FT_V_IDLE)) return "not on the battle map";
@@ -1788,7 +1807,7 @@ static const char* ft_compose(Emu* s, const void* state, uint32_t* const* out, i
 		else ftPages = 0;
 		if (!st || turn) {
 			if (ok[0] && !ftTurnTaken && getenv("GBADS_DEBUG")) fprintf(stderr, "ft turn %u (unit %04x): turn order taken\n", ftTurnN, (unsigned) (ftTurnRec & 0xFFFF));
-			if (ok[0]) ftTurnTaken = true;
+			if (ok[0]) ftTurnTaken = true, ftListRec = ftTurnRec, ftListSig = ftTurnSig;
 			for (int i = 0; i < 2; ++i) {
 				if (ok[i]) memcpy(win[i], nw[i], (size_t) a[i] * b[i] * 4), memcpy(win3[i], nw3[i], (size_t) a[i] * b[i] * 4), ww[i] = a[i], wh[i] = b[i];
 			}
@@ -1798,6 +1817,7 @@ static const char* ft_compose(Emu* s, const void* state, uint32_t* const* out, i
 	free(tmp);
 	if (!ftPages && !ww[0] && !ww[1]) return "nothing opened";
 	*nOut = ftPages && max >= 2 ? 2 : 1;
+	ftShowsTurn = !ftPages;
 	for (int n = 0; n < *nOut; ++n) {
 		uint32_t* o = out[n];
 		for (int i = 0; i < w * h; ++i) o[i] = SCREEN_GREY;
@@ -1808,6 +1828,21 @@ static const char* ft_compose(Emu* s, const void* state, uint32_t* const* out, i
 		ft_draw_turn(o, w, h);
 	}
 	return NULL;
+}
+
+int profile_ft_turn_entry(int x, int y) {
+	if (!ftShowsTurn) return -2;
+	for (int k = 0; k < ftEntryN; ++k)
+		if (x >= ftEntry[k][0] && x <= ftEntry[k][2] && y >= ftEntry[k][1] && y <= ftEntry[k][3]) return k;
+	return -1;
+}
+int profile_ft_ui(Emu* e) {
+	return emu_read8(e, FT_UI - (e->gameCode[3] == 'J' ? 0x30 : 0));
+}
+bool profile_ft_turn_ready(Emu* e) {
+	if (!ft_virt(e, FT_V_BATTLE) || ft_virt(e, FT_V_THEIRS) || !ft_bg0(e, FT_MAP_CNT) || profile_ft_ui(e) != 1) return false;
+	uint32_t rec = emu_read32(e, FT_ACTIVE - (e->gameCode[3] == 'J' ? 0x30 : 0));
+	return rec >> 24 == 0x02 && rec == ftListRec && ft_turn_sig(e, rec) == ftListSig;
 }
 
 /* ----------------------------------------------------------- Fire Emblem
@@ -1840,6 +1875,13 @@ typedef struct {
 	 * Emblem: Fuuin no Tsurugi's units keep them 2 bytes earlier, and it
 	 * has fewer) */
 	uint8_t unitXY, nUnits;
+	/* (游典) the unit list (the map menu's first item, 部队): the menu's process script and the map
+	 * menu's definition (a menu's +0x30; its item at +0x61), the list's script and where it waits for
+	 * input, the list's units in order (pointers to 12-byte entries, each a unit's data first) and how
+	 * many (0: not found for this release: no list, the logo) */
+	uint32_t menu, mapMenu, list;
+	uint8_t listLoop, listScroll; /* (and its scroll, in pixels: 16 a row) */
+	uint32_t sorted, sortedN;
 } FeRegion;
 #define FE7_AT .atMini = 0x50, .atIdle = 0x70, .atMenu = 0xD0, .atFight = 0xF0, .unitXY = 0x10, .nUnits = 144
 #define FE8_AT .atMini = 0x60, .atIdle = 0x80, .atMenu = 0xE8, .atFight = 0x108, .unitXY = 0x10, .nUnits = 144
@@ -1851,7 +1893,8 @@ static const FeRegion feRegions[] = {
 	{ '7', 'E', 0x0202BBF8, 0x02024E28, 0x0202BBCC, 0x0202BD50, 0x08B93374, 0x08B90D88, 0x08B9A99C, 0x08B937AC, 0x08CC1F5C, 0, FE7_AT },
 	{ '7', 'Y', 0x0202BBF8, 0x02024E28, 0x0202BBCC, 0x0202BD50, 0x08C57730, 0x08C54ECC, 0x08C5ECE8, 0x08C57B8C, 0x08D88F1C, 0x08DC195C, FE7_AT },
 	{ '7', 'X', 0x0202BBF8, 0x02024E28, 0x0202BBCC, 0x0202BD50, 0x08C8EBA0, 0x08C8C33C, 0x08C96158, 0x08C8EFFC, 0x08DC195C, 0, FE7_AT },
-	{ '7', 'J', 0x0202BBF4, 0x02024E20, 0x0202BBC8, 0x0202BD4C, 0x08C02630, 0x08BFFF78, 0x08C09CE8, 0x08C02A68, 0x08D8A520, 0, FE7_AT },
+	{ '7', 'J', 0x0202BBF4, 0x02024E20, 0x0202BBC8, 0x0202BD4C, 0x08C02630, 0x08BFFF78, 0x08C09CE8, 0x08C02A68, 0x08D8A520, 0, FE7_AT,
+	  .menu = 0x08C09BF4, .mapMenu = 0x08C04DB0, .list = 0x08D8B71C, .listLoop = 0x50, .listScroll = 0x3E, .sorted = 0x0200CBF0, .sortedN = 0x0200E668 },
 	/* Fire Emblem: The Sacred Stones (the same engine; its RAM mapped
 	 * from Fire Emblem's by tools/romxref.py, its process scripts found
 	 * running in the owner's states and a new game played through: the
@@ -1862,14 +1905,16 @@ static const FeRegion feRegions[] = {
 	/* (Europe: the USA's RAM; Japan: 4 bytes lower but the process slots.
 	 * Their scripts found by the USA ones' commands) */
 	{ '8', 'P', 0x0202BCF0, 0x02024E68, 0x0202BCC4, 0x0202BE4C, 0x087ABDB8, 0x087A2ADC, 0x087DBBCC, 0x087AC29C, 0x08A8EE00, 0, FE8_AT },
-	{ '8', 'J', 0x0202BCEC, 0x02024E68, 0x0202BCC0, 0x0202BE48, 0x085C2F58, 0x085B98A0, 0x085E3538, 0x085C3400, 0x08A72A90, 0, FE8_AT },
+	{ '8', 'J', 0x0202BCEC, 0x02024E68, 0x0202BCC0, 0x0202BE48, 0x085C2F58, 0x085B98A0, 0x085E3538, 0x085C3400, 0x08A72A90, 0, FE8_AT,
+	  .menu = 0x085E06B0, .mapMenu = 0x085C56F4, .list = 0x08A934EC, .listLoop = 0x60, .listScroll = 0x3E, .sorted = 0x0200D6E0, .sortedN = 0x0200F158 },
 	/* Fire Emblem: Fuuin no Tsurugi (Japan only; AFEJ: 'E', 'J'): its RAM
 	 * mapped from Rekka no Ken's by tools/romxref.py (gPlaySt, the units)
 	 * and the process slots by their free list; its scripts by matching
 	 * the fireemblem6j decompilation's (ProcScr_PlayerPhase, ProcScr_Event,
 	 * ProcScr_EkrBattle, ProcScr_PhaseIntro, ProcScr_StatScreen). The fan
 	 * translation (FE6 Localization) keeps all of them. */
-	{ 'E', 'J', 0x0202AA48, 0x02023CC4, 0x0202AA1C, 0x0202AB78, 0x085C56A8, 0x085C40A4, 0x085CB528, 0x085C5AA0, 0x08677680, 0, FE6_AT },
+	{ 'E', 'J', 0x0202AA48, 0x02023CC4, 0x0202AA1C, 0x0202AB78, 0x085C56A8, 0x085C40A4, 0x085CB528, 0x085C5AA0, 0x08677680, 0, FE6_AT,
+	  .menu = 0x085CB424, .mapMenu = 0x085C7648, .list = 0x08678484, .listLoop = 0x50, .listScroll = 0x40, .sorted = 0x0200CC38, .sortedN = 0x0200CD38 },
 };
 static const FeRegion* fe_r = &feRegions[0];
 static void fe_region(Emu* e) {
@@ -1999,6 +2044,92 @@ static uint32_t fe_virt(Emu* e, uint32_t addr) {
 static uint32_t fePageKey;
 static int fePageN, feLastChapter = -1;
 
+/* (游典, FE-11) With the cursor free on no unit: the unit list (the map menu's 部队), as the game
+ * draws it, six rows a picture, from the top (the list's own cursor brought there), its units
+ * recorded row by row for a tap on it (touch_fe.c). Taken again only when a unit changes. */
+#define FE_LIST_PAGES 8
+static uint32_t listPage[FE_LIST_PAGES][GBA_W * GBA_H];
+static uint32_t listUnits[FE_LIST_PAGES][FE_LIST_ROWS];
+static uint32_t listKey;
+static int listN;
+/* what each picture last composed is (FE_PAGE_*) and, on a list's, its rows' units */
+#define FE_TAP_PAGES 16
+static volatile int fePageKind[FE_TAP_PAGES];
+static volatile uint32_t fePageUnits[FE_TAP_PAGES][FE_LIST_ROWS];
+
+/* The process running `start` (its slot's address), 0 if none is. */
+static uint32_t fe_proc_slot(Emu* e, uint32_t start) {
+	for (int i = 0; i < 64; ++i) {
+		uint32_t a = FE_PROCS + i * 0x6C;
+		if (emu_read32(e, a) == start) return a;
+	}
+	return 0;
+}
+
+/* A unit on the map under the cursor (any army's). */
+static bool fe_unit_at_cursor(Emu* e) {
+	uint32_t cur = emu_read32(e, FE_CURSOR);
+	for (uint32_t a = FE_UNITS; a < FE_UNITS + FE_UNITS_LEN; a += 0x48) {
+		if (emu_read8(e, a + 3) == 8 && emu_read8(e, a + fe_r->unitXY) == (cur & 0xFF) && emu_read8(e, a + fe_r->unitXY + 1) == ((cur >> 16) & 0xFF)) return true;
+	}
+	return false;
+}
+
+/* The list waiting for input (its fade done, no page sliding, no scroll under way). */
+static bool fe_list_still(Emu* s, uint32_t l) {
+	return emu_read32(s, l) == fe_r->list && emu_read32(s, l + 4) == fe_r->list + fe_r->listLoop && !(emu_read16(s, l + fe_r->listScroll) & 15);
+}
+
+/* The unit list opened on this copy (A on the empty place: the map menu, its first item, A), its
+ * pictures into listPage, six rows each: how many. Any step not as expected: none. */
+static int fe_list(Emu* s, int max) {
+	if (!fe_r->list) return 0;
+	aw_run(s, 0, 12); /* (A isn't taken while the cursor glides) */
+	aw_tap(s, K_A, 1);
+	uint32_t m = 0;
+	for (int f = 0; f < 30 && !m; ++f) {
+		m = fe_proc_slot(s, fe_r->menu);
+		if (!m) aw_run(s, 0, 1);
+	}
+	/* the map menu, on its first item (部队) */
+	if (!m || emu_read32(s, m + 0x30) != fe_r->mapMenu) return 0;
+	aw_run(s, 0, 8);
+	if (emu_read8(s, m + 0x61) != 0 || emu_read32(s, m) != fe_r->menu) return 0;
+	aw_tap(s, K_A, 1);
+	uint32_t l = 0;
+	for (int f = 0; f < 150 && !(l && fe_list_still(s, l)); ++f) {
+		l = fe_proc_slot(s, fe_r->list);
+		aw_run(s, 0, 1);
+	}
+	if (!l || !fe_list_still(s, l)) return 0;
+	int n = emu_read8(s, fe_r->sortedN);
+	if (n <= 0 || n > 64) return 0;
+	/* its cursor to the top (it opens on the unit last looked at) */
+	for (int i = 0; i < 80 && (emu_read8(s, l + 0x30) || emu_read16(s, l + fe_r->listScroll)); ++i) aw_tap(s, K_UP, 1);
+	aw_run(s, 0, 4);
+	if (emu_read16(s, l + fe_r->listScroll) || !fe_list_still(s, l)) return 0;
+	int pages = 0, last = -1;
+	while (pages < max && pages < FE_LIST_PAGES) {
+		int first = pages * FE_LIST_ROWS;
+		if (first > n - FE_LIST_ROWS) first = n - FE_LIST_ROWS;
+		if (first < 0) first = 0;
+		if (first <= last) break;
+		/* (the list scrolls a row at a time once its cursor is past the fourth row) */
+		for (int i = 0; i < 80 && emu_read16(s, l + fe_r->listScroll) / 16 < first; ++i) aw_tap(s, K_DOWN, 1);
+		aw_run(s, 0, 6);
+		if (!fe_list_still(s, l) || emu_read16(s, l + fe_r->listScroll) != first * 16) break;
+		memcpy(listPage[pages], s->fb, sizeof(listPage[pages]));
+		for (int r = 0; r < FE_LIST_ROWS; ++r) {
+			int i = first + r;
+			uint32_t ent = i < n ? emu_read32(s, fe_r->sorted + 4 * i) : 0;
+			listUnits[pages][r] = ent ? emu_read32(s, ent) : 0;
+		}
+		last = first;
+		++pages;
+	}
+	return pages;
+}
+
 static const char* fe_compose(Emu* s, const void* state, uint32_t* const* out, int* nOut, int* step, int w, int h) {
 	BIG2(uint32_t, page, FE_PAGES, GBA_W * GBA_H);
 	BIG2(uint32_t, fresh, FE_PAGES, GBA_W * GBA_H);
@@ -2007,21 +2138,32 @@ static const char* fe_compose(Emu* s, const void* state, uint32_t* const* out, i
 	fe_region(s);
 	*nOut = 1;
 	*step = 300; /* 5 seconds a page */
-	int pages = 0;
+	int pages = 0, kind = FE_PAGE_NONE;
+	const uint32_t* src[FE_LIST_PAGES > FE_PAGES ? FE_LIST_PAGES : FE_PAGES] = { 0 };
 	if (!emu_state_load(s, state)) return "state load failed";
 	emu_frame(s, 0);
 	int chapter = emu_read8(s, FE_CHAPTER_NO);
 	/* a unit selected (or its menu): no status (its commands take the place) */
 	bool cursorFree = fe_proc(s, FE_P_PHASE) == FE_IDLE;
-	if (chapter != feLastChapter) feLastChapter = chapter, fePageKey = 0, fePageN = 0;
-	if (cursorFree) {
+	if (chapter != feLastChapter) feLastChapter = chapter, fePageKey = 0, fePageN = 0, listKey = 0, listN = 0;
+	/* the units' data and the chapter (the list's key; the status's adds the cursor) */
+	uint32_t units = 2166136261u;
+	for (uint32_t a = FE_UNITS; a < FE_UNITS + FE_UNITS_LEN; a += 4) units = (units ^ emu_read32(s, a)) * 16777619u;
+	units = (units ^ (uint32_t) chapter) * 16777619u;
+	if (cursorFree && fe_r->list && !fe_unit_at_cursor(s)) {
+		/* (游典, FE-11) no unit under the cursor: the unit list */
+		if (units != listKey) {
+			listN = fe_list(s, max);
+			if (emu_cancelled(s)) return "called off";
+			listKey = listN ? units : 0;
+		}
+		pages = listN, kind = FE_PAGE_LIST;
+		for (int k = 0; k < pages; ++k) src[k] = listPage[k];
+	} else if (cursorFree) {
 		/* the status of the unit under the cursor, if there's one: taken
 		 * again only when the cursor or a unit changes (so it doesn't move
 		 * between pictures: a blink, a step) */
-		uint32_t key = 2166136261u;
-		for (uint32_t a = FE_UNITS; a < FE_UNITS + FE_UNITS_LEN; a += 4) key = (key ^ emu_read32(s, a)) * 16777619u;
-		key = (key ^ emu_read32(s, FE_CURSOR)) * 16777619u;
-		key = (key ^ (uint32_t) chapter) * 16777619u;
+		uint32_t key = (units ^ emu_read32(s, FE_CURSOR)) * 16777619u;
 		if (key == fePageKey) {
 			pages = fePageN;
 		} else {
@@ -2044,25 +2186,42 @@ static const char* fe_compose(Emu* s, const void* state, uint32_t* const* out, i
 			 * status, or there's no unit under the cursor: a status that
 			 * didn't open for a moment (the cursor still moving) is tried
 			 * again at the next picture */
-			bool unit = false;
-			uint32_t cur = emu_read32(s, FE_CURSOR);
-			for (uint32_t a = FE_UNITS; a < FE_UNITS + FE_UNITS_LEN && !unit; a += 0x48) {
-				unit = emu_read8(s, a + 3) == 8 && emu_read8(s, a + fe_r->unitXY) == (cur & 0xFF) && emu_read8(s, a + fe_r->unitXY + 1) == ((cur >> 16) & 0xFF);
-			}
+			bool unit = fe_unit_at_cursor(s);
 			if (emu_cancelled(s)) return "called off";
 			memcpy(page, fresh, sizeof(page[0]) * (size_t) pages);
 			fePageKey = pages || !unit ? key : 0, fePageN = pages;
 		}
+		kind = FE_PAGE_STATUS;
+		for (int k = 0; k < pages; ++k) src[k] = page[k];
 	}
 	*nOut = pages ? pages : 1;
 	for (int k = 0; k < *nOut; ++k) {
 		uint32_t* o = out[k];
 		for (int i = 0; i < w * h; ++i) o[i] = MAP_BG_NAVY; /* (the logo goes there) */
 		for (int y = 0; pages && y < GBA_H && y < h; ++y) {
-			for (int x = 0; x < GBA_W && x < w; ++x) o[y * w + x] = page[k][y * GBA_W + x] | 0xFF000000;
+			for (int x = 0; x < GBA_W && x < w; ++x) o[y * w + x] = src[k][y * GBA_W + x] | 0xFF000000;
 		}
 	}
+	/* (游典) what each picture is, for a tap on it (touch_fe.c) */
+	for (int k = 0; k < FE_TAP_PAGES; ++k) {
+		fePageKind[k] = k < pages ? kind : FE_PAGE_NONE;
+		for (int r = 0; r < FE_LIST_ROWS; ++r) fePageUnits[k][r] = k < pages && kind == FE_PAGE_LIST ? listUnits[k][r] : 0;
+	}
 	return NULL;
+}
+
+int profile_fe_page(int idx, uint32_t units[FE_LIST_ROWS]) {
+	if (idx < 0 || idx >= FE_TAP_PAGES) return FE_PAGE_NONE;
+	for (int r = 0; r < FE_LIST_ROWS; ++r) units[r] = fePageUnits[idx][r];
+	return fePageKind[idx];
+}
+
+bool profile_fe_idle(Emu* e, uint32_t* cursor, int* unitXY) {
+	fe_region(e);
+	*cursor = FE_CURSOR, *unitXY = fe_r->unitXY;
+	if (!emu_read32(e, FE_CHAPTER) || emu_read8(e, FE_TURN) != 0) return false;
+	if (fe_proc(e, FE_P_PHASE) != FE_IDLE || fe_proc(e, FE_P_EVENT) || fe_proc(e, FE_P_BANNER) || fe_proc(e, FE_P_BATTLE)) return false;
+	return !fe_proc(e, FE_P_STATUS) && !(fe_r->status2 && fe_proc(e, fe_r->status2)) && !(fe_r->menu && fe_proc_slot(e, fe_r->menu));
 }
 
 /* ---------------------------------------------------------- Sword of Mana
@@ -4579,6 +4738,20 @@ static const char* gs_status_pages(Emu* s, bool (*walking)(Emu*), bool (*menu)(E
 
 static bool gs_battle_status(Emu* s) {
 	return emu_read8(s, GS_BMENU + GS_GER(s)) == 3;
+/* (游典) the walking Status's pages as last taken (0: a battle's Status, or none yet), for a tap on its
+ * party row (touch_gs.c) */
+static volatile int gsStatusPages;
+int profile_gs_status_pages(void) {
+	return gsStatusPages;
+}
+/* who's in the party, a bit per character (both games, every release: Golden Sun's four, The Lost Age's
+ * eight) — the Status has a page for each. Read as a bound on the pages: the round to the first again is
+ * told by its stats panel, where the Djinn (The Lost Age's, at least) bob, so a party of fewer than eight
+ * with Djinn went round again to eight pages. */
+#define GS_PARTY_BITS 0x02000040
+static int gs_party_count(Emu* s) {
+	int n = __builtin_popcount(emu_read8(s, GS_PARTY_BITS));
+	return n >= 1 && n <= GS_PAGES ? n : GS_PAGES;
 }
 
 static const char* gs_compose(Emu* s, const void* state, uint32_t* const* out, int* nOut, int* step, int w, int h) {
@@ -4588,6 +4761,7 @@ static const char* gs_compose(Emu* s, const void* state, uint32_t* const* out, i
 	emu_hide_sprites(s, NULL, 0); /* (what the last picture left out) */
 	if (!emu_state_load(s, state)) return "state load failed";
 	emu_frame(s, 0);
+	if (max > gs_party_count(s)) max = gs_party_count(s);
 	if (emu_read8(s, GS_INPUT) == 5) {
 		/* a battle, the player choosing: the battle's Status of the one choosing (GS-7) */
 		int who = emu_read8(s, GS_WHO);
@@ -4611,6 +4785,7 @@ static const char* gs_compose(Emu* s, const void* state, uint32_t* const* out, i
 			for (int y = 0; y < h && y < GBA_H; ++y) memcpy(&out[k][y * w], &gsPage[k][y * GBA_W], (w < GBA_W ? w : GBA_W) * sizeof(uint32_t));
 			gs_no_help(out[k], w);
 		}
+		gsStatusPages = 0;
 		return NULL;
 	}
 	if (emu_read8(s, GS_BSCENE + GS_GER(s)) != 0x5F) return "a battle playing out"; /* (the logo: GS-8) */
@@ -4621,6 +4796,7 @@ static const char* gs_compose(Emu* s, const void* state, uint32_t* const* out, i
 		for (int y = 0; y < h && y < GBA_H; ++y) memcpy(&out[k][y * w], &gsPage[k][y * GBA_W], (w < GBA_W ? w : GBA_W) * sizeof(uint32_t));
 		gs_no_prompt_box(out[k], w);
 	}
+	gsStatusPages = n;
 	return NULL;
 }
 
@@ -4736,6 +4912,7 @@ static const char* gs2_compose(Emu* s, const void* state, uint32_t* const* out, 
 	emu_frame(s, 0);
 	uint16_t map = emu_read16(s, a->map);
 	if (map == 0) return "the title";
+	if (max > gs_party_count(s)) max = gs_party_count(s);
 	if (map == GS2_BATTLE) {
 		if (emu_read8(s, a->input) != 5) return "a battle playing out"; /* (the logo: GS2-8) */
 		/* the player choosing: the battle's Status of the one choosing (GS2-7),
@@ -4766,6 +4943,7 @@ static const char* gs2_compose(Emu* s, const void* state, uint32_t* const* out, 
 			gs_no_help(out[k], w);
 			gs2_black_corners(out[k], w, false);
 		}
+		gsStatusPages = 0;
 		return NULL;
 	}
 	const char* err = gs_status_pages(s, gs2_walking, gs2_menu, gs2_status, gs2Walk, 2, max, nOut); /* (GS2-1) */
@@ -4776,6 +4954,7 @@ static const char* gs2_compose(Emu* s, const void* state, uint32_t* const* out, 
 		gs_no_prompt_box(out[k], w);
 		gs2_black_corners(out[k], w, true);
 	}
+	gsStatusPages = n;
 	return NULL;
 }
 
@@ -14372,6 +14551,31 @@ static void sfa3_jpn(MapProfile* p) {
 }
 
 static const MapProfile profiles[] = {
+	/* (游典) its own Pokémon pages first: GBA DS's (the Party and the Map, "preliminary", below) still has
+	 * the releases these leave out (the other languages, Japan's FireRed / LeafGreen and Emerald) */
+	{
+		/* Pokémon FireRed, LeafGreen and Emerald (游典's fork): the party,
+		 * drawn live from the game's memory (src/poke.c,
+		 * docs/games/pokemon-gen3.md); the logo before there is one */
+		.codes = { "BPRE", "BPGE", "BPEE" },
+		.title = "Pokémon FireRed / LeafGreen / Emerald",
+		.crop_w = GBA_W,
+		.crop_h = GBA_H,
+		.virt = poke_virt,
+		.liveView = poke_live_view,
+		.live = { { POKE_V_NEVER, 0xFF, 1, 1 } },
+	},
+	{
+		/* Pokémon Ruby and Sapphire, USA and Japan (Chinese translations
+		 * are of the Japanese release): as above */
+		.codes = { "AXVE", "AXPE", "AXVJ", "AXPJ" },
+		.title = "Pokémon Ruby / Sapphire",
+		.crop_w = GBA_W,
+		.crop_h = GBA_H,
+		.virt = poke_virt,
+		.liveView = poke_live_view,
+		.live = { { POKE_V_NEVER, 0xFF, 1, 1 } },
+	},
 #ifdef GBADS_TEST_PROFILE
 	/* Not a game's profile: Pokemon Emerald's title screen, where START
 	 * brings up the main menu - for testing captures on a hidden copy
@@ -14529,6 +14733,7 @@ static const MapProfile profiles[] = {
 	{
 		.codes = { "AMTE" },
 		.title = "Metroid Fusion",
+		.dimWhileOwnMap = true,
 		.open = { { K_START, 4 } },
 		.settleMax = 180, .stableFrames = 3, .maxDiff = 640,
 		.crop_x = 0, .crop_y = 0, .crop_w = 240, .crop_h = 160,
@@ -19402,6 +19607,12 @@ static const Variant variants[] = {
 	 * comes ~700 frames after A); its races not tried (f-zero-gp-legend.md) */
 	{ "BFZP", "BFZE", 0, lang_menu },
 	{ "AFZC", "AFZE", 0, fzm_chn },
+	/* 国行 (iQue, 神游) and its Chinese releases: 游典's (github.com/dukewan/gba-ds youdian), each
+	 * shift found by a RAM search on the iQue ROM (the profile's game-state byte, play / pause / play)
+	 * and checked with tools/harness auto (the map captured) */
+	{ "AMTC", "AMTE", 0x34, NULL },
+	/* Super Mario Advance 2 (iQue): Japan's RAM (its pause byte 0x03002BB3, the game mode 3 above) */
+	{ "AA2C", "AA2E", 0, sma2_jpn },
 	{ "BCNJ", "BCNE", 0, cnk_jpn },
 	{ "AVRJ", "AVRE", 0, vr3_jpn },
 	{ "A2GJ", "A2GE", 0, gt3_jpn },
@@ -19651,7 +19862,7 @@ static void composers_forget(void) {
 	awStatusRow = -1;
 	awMiniW = awMiniH = awMiniAge = 0, awMiniKey = 0;
 	/* Fire Emblem */
-	fePageKey = 0, fePageN = 0, feLastChapter = -1;
+	fePageKey = 0, fePageN = 0, feLastChapter = -1, listKey = 0, listN = 0;
 	/* Final Fantasy Tactics Advance */
 	ftCheckerOk = false, ftPartyTries = 0;
 	ftLawsW = ftLawsH = 0, ftLawsAt = 0;
