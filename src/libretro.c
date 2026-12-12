@@ -1029,6 +1029,9 @@ static void core_touch(void) {
 	else if (down && !wasDown) {
 		if (touch_tap(&emu, second_page(), fx / 2, fy / 2)) {
 			if (touch_page() >= 0) core_show_page(touch_page());
+			/* (taken again: on the toggle's other view, that view — a forced map would bring the game's own
+			 * view back, as for a new room; The Minish Cap's Items page with the item just put on B) */
+			else if (sec.viewAlt) sec.refresh.sinceMapRequest = 1 << 20;
 			else sec.refresh.forceMap = true;
 		} else if (toggle_ready()) {
 			toggle_press();
