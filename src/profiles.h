@@ -1159,9 +1159,11 @@ int profile_fe_page(int idx, uint32_t units[FE_LIST_ROWS]);
  * cursor's previous place, where it's going and where it's drawn, in pixels), *unitXY where a unit's
  * x, y bytes are in its data. */
 bool profile_fe_idle(Emu* e, uint32_t* cursor, int* unitXY);
-/* (游典) The Minish Cap: the second screen shows the Items page (the toggle's other view, or before the map),
- * its items in their 16 places as it was taken; false if it shows the map */
-bool profile_tmc_items(uint8_t items[16]);
+/* (游典) The Minish Cap: the page the second screen last took — 0 the map, 1 Items (its items in their 16
+ * places into `items`, if given), 2 Quest Status — and the page the toggle's other view is to take next
+ * (0 Items, 1 Quest Status) */
+int profile_tmc_page(uint8_t items[16]);
+void profile_tmc_alt_page(int quest);
 /* Applies p's romPatch list (all of it, or nothing if any part doesn't
  * match); true if there was one and it went in. */
 bool profile_patch_rom(const MapProfile* p, Emu* e);

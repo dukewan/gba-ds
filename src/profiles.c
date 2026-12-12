@@ -12776,22 +12776,25 @@ static uint32_t tmc_virt(Emu* e, uint32_t addr) {
 	return noMap | 0xFF;
 }
 
-/* the menu open on the wanted tab (a map's, or Items before the map —
- * 游典's: Items, not Quest Status) and idle (its fade-in over) */
-static bool tmc_tab_up(Emu* s, bool items) {
-	uint8_t tab = emu_read8(s, TMC_TAB);
-	return emu_read8(s, TMC_SUB) == 7 && emu_read8(s, TMC_STEP) == 2 && (items ? tab == 1 : (tab == 4 || tab == 5));
+/* the menu open on the wanted tab (tab: 1 Items, 2 Quest Status, else a map's) and idle (its fade-in over) */
+static bool tmc_tab_up(Emu* s, int tab) {
+	uint8_t at = emu_read8(s, TMC_TAB);
+	return emu_read8(s, TMC_SUB) == 7 && emu_read8(s, TMC_STEP) == 2 && (tab == 1 || tab == 2 ? at == tab : (at == 4 || at == 5));
 }
 
-/* (游典) The Items page's items in its 16 places (gPauseMenu.items, 0x02000090: the game puts them there
- * as the page opens), taken with the page, for a tap on one (touch.c: it goes on B) */
+/* (游典) The pages beside the map, 游典's (until 1.9, and again from 12-12 — the owner: 「缩小帽还是我们做最好」):
+ * the toggle's other view is Items, then (a tap off its items) Quest Status, then (a tap) the map again —
+ * before the map, Items and Quest Status in turn. The Items page's items in its 16 places (gPauseMenu.items,
+ * 0x02000090: the game puts them there as the page opens) are taken with it, for a tap on one (touch.c: it
+ * goes on B). */
 static uint8_t tmcItems[16];
-static volatile bool tmcItemsShown;
-bool profile_tmc_items(uint8_t items[16]) {
-	if (!tmcItemsShown) return false;
-	memcpy(items, tmcItems, 16);
-	return true;
+static volatile int tmcShown;   /* the page last taken: 0 the map, 1 Items, 2 Quest Status */
+static volatile int tmcAltPage; /* the other view's page: 0 Items, 1 Quest Status */
+int profile_tmc_page(uint8_t items[16]) {
+	if (tmcShown == 1 && items) memcpy(items, tmcItems, 16);
+	return tmcShown;
 }
+void profile_tmc_alt_page(int quest) { tmcAltPage = quest; }
 
 /* Link's head on the map blinks in the game; on the second screen it stays on
  * (TMC-7). The game builds its sprite table in RAM (0x03000020, 128 entries:
@@ -12840,6 +12843,10 @@ static const char* tmc_compose(Emu* s, const void* state, uint32_t* const* out, 
 	static const SpriteRule hide[] = {
 		{ 0, 48, 239, 72, 16, 32, 1 },
 		{ 160, -16, 239, 24, 250, 300, 0 }, /* it bobs, partly above the screen */
+		/* Quest Status only (TMC-4): the cursor's corners (tile 15) and
+		 * the SLEEP and SAVE buttons (tiles 704-752, along y 111) */
+		{ 30, 36, 80, 80, 15, 15, 2 },
+		{ 115, 108, 236, 134, 704, 752, 2 },
 	};
 	int max = *nOut < TMC_FRAMES ? *nOut : TMC_FRAMES;
 	*nOut = 1;
@@ -12847,37 +12854,42 @@ static const char* tmc_compose(Emu* s, const void* state, uint32_t* const* out, 
 	if (!emu_state_load(s, state)) return "state load failed";
 	emu_frame(s, 0);
 	if (emu_read8(s, TMC_TASK) != 2 || emu_read8(s, TMC_SUB) != 2) return "map button did nothing";
-	/* no Map tab without the map: Items instead (游典's: Items, its items tapped onto B, as before 1.9 — the
-	 * owner, 12-12; GBA DS shows Quest Status) */
-	const bool quest = ((emu_read8(s, TMC_ITEM_MAP) >> 6) & 3) == 0 || mapcap_alt_view(); /* (or the toggle's other view, TMC-4) */
+	/* no Map tab without the map: the other pages instead (TMC-4; 游典's: Items or Quest Status, above) */
+	const bool other = ((emu_read8(s, TMC_ITEM_MAP) >> 6) & 3) == 0 || mapcap_alt_view(); /* (or the toggle's other view, TMC-4) */
+	const int tab = !other ? 4 : tmcAltPage ? 2 : 1;
+	const bool quest = tab == 2, mapUp = tab == 4;
 	/* START, until the menu is up: it isn't taken during a fade or a
 	 * message, which may pass in a few frames */
-	for (int tries = 0; tries < 4 && !tmc_tab_up(s, quest); ++tries) {
-		emu_write8(s, TMC_TAB, quest ? 1 : 4);
+	for (int tries = 0; tries < 4 && !tmc_tab_up(s, tab); ++tries) {
+		emu_write8(s, TMC_TAB, (uint8_t) tab);
 		aw_run(s, K_START, 4);
 		aw_run(s, 0, 4);
-		for (int f = 0; f < 50 && !tmc_tab_up(s, quest); ++f) emu_frame_blind(s, 0);
+		for (int f = 0; f < 50 && !tmc_tab_up(s, tab); ++f) emu_frame_blind(s, 0);
 	}
-	if (!tmc_tab_up(s, quest)) return "map button did nothing";
+	if (!tmc_tab_up(s, tab)) return "map button did nothing";
 	if (emu_cancelled(s)) return "called off";
-	emu_hide_sprites(s, hide, 2);
-	if (quest) {
+	emu_hide_sprites(s, hide, quest ? 4 : 2);
+	/* Quest Status: BG0 holds only the name bar (of the item the cursor was
+	 * left on); without it the scroll drawn behind shows, whole (TMC-5) */
+	if (quest) emu_layers(s, 0x1E);
+	if (tab == 1) {
 		for (int i = 0; i < 16; ++i) tmcItems[i] = emu_read8(s, 0x02000090 + (uint32_t) i);
 	}
-	tmcItemsShown = quest;
+	tmcShown = tab == 4 ? 0 : tab;
+	if (mapUp) tmcAltPage = 0; /* (back on the map: the other view starts at Items again) */
 	TmcHead head = { false, 0, { 0, 0, 0 } };
 	/* the head blinks: run until it's been seen, to know where it goes */
-	for (int f = 0; f < 90 && !quest && !head.seen; ++f) {
+	for (int f = 0; f < 90 && mapUp && !head.seen; ++f) {
 		emu_frame_blind(s, 0);
 		tmc_head_fix(s, &head);
 	}
-	tmc_run(s, 4, !quest, &head);
+	tmc_run(s, 4, mapUp, &head);
 	int cw = w < GBA_W ? w : GBA_W, ch = h < GBA_H ? h : GBA_H;
 	for (int y = 0; y < ch; ++y) memcpy(&out[0][y * w], &emu_fb(s)[y * GBA_W], (size_t) cw * 4);
 	bool animated = false;
 	for (int i = 1; i < max; ++i) {
-		tmc_run(s, TMC_FRAME_STEP, !quest, &head);
-		if (!tmc_tab_up(s, quest)) break;
+		tmc_run(s, TMC_FRAME_STEP, mapUp, &head);
+		if (!tmc_tab_up(s, tab)) break;
 		for (int y = 0; y < ch; ++y) memcpy(&out[i][y * w], &emu_fb(s)[y * GBA_W], (size_t) cw * 4);
 		if (memcmp(out[i], out[0], (size_t) w * h * 4)) animated = true;
 		*nOut = i + 1;
@@ -12889,7 +12901,7 @@ static const char* tmc_compose(Emu* s, const void* state, uint32_t* const* out, 
 	return NULL;
 }
 
-/* the toggle's other view (Items, 游典's) is there when the map is: without the Map tab Items is the picture already */
+/* the toggle's other view (Items / Quest Status, 游典's) is there when the map is: without the Map tab they're the picture already */
 static bool tmc_alt_here(Emu* live) {
 	return ((emu_read8(live, TMC_ITEM_MAP) >> 6) & 3) != 0;
 }
