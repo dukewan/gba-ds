@@ -11,6 +11,7 @@
 #include "toggle.h"
 #include "poke.h"  /* (游典) */
 #include "touch.h" /* (游典) */
+#include "twins.h" /* (游典: tallLive, tallTop, tallBot) */
 #include <libretro.h>
 #include <pthread.h>
 #ifdef __ANDROID__
@@ -337,7 +338,9 @@ static void core_draw(uint32_t* dst, size_t pitchPx) {
 	uint32_t* other = dst + (swap ? 0 : CORE_HALF * pitchPx);
 	const CorePic* p = NULL;
 	putH = CORE_HALF;
-	core_put(game, pitchPx, emu_fb(&emu), GBA_W, GBA_H, 2, 0, false);
+	/* (游典) a live two-screen view (Pokémon Pinball's table, Sonic Pinball Party's, DK: King of Swing's level):
+	 * the game's half is the view's (twins.c), the other half comes as presentGba, as the old core drew it */
+	core_put(game, pitchPx, tallLive ? (cfg.swap ? tallBot : tallTop) : emu_fb(&emu), GBA_W, GBA_H, 2, 0, false);
 	putH = lowH;
 	/* (游典) a Pokémon page, at its own 480 x lowH */
 	const uint32_t* page = pokeHi ? poke_page_hi() : NULL;
@@ -819,7 +822,7 @@ static void core_state_dir(void) {
  * the ones a core sets (core_options: the options') */
 static void core_config(void) {
 	if (testCfgSet) cfg = testCfg;
-	else cfg = (Config) { .autoRotate = true, .toggle = true }; /* (tallLive off: the two-screen views draw a game half this core doesn't; the toggle on: 游典's taps on the second screen turn it, core_touch) */
+	else cfg = (Config) { .autoRotate = true, .toggle = true, .tallLive = true }; /* (游典: tallLive on, core_draw draws the views' game half; the toggle on: 游典's taps on the second screen turn it, core_touch) */
 	snprintf(cfg.stateDir, sizeof(cfg.stateDir), "%s", stateDir);
 }
 
