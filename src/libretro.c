@@ -43,6 +43,7 @@ static int lowH = CORE_HALF;
 #define FRAME_H (CORE_HALF + lowH)
 static int putH = CORE_HALF; /* (core_put's half: its height) */
 #define CORE_SAVE_SIZE 0x20000 /* GBA_SIZE_FLASH1M: the largest battery save */
+#define CORE_BLOCK_IN_STATES 0 /* (游典: see core_block) */
 #define CORE_COPY_HEAD 20      /* room for the header of a state for run-ahead's second instance */
 
 static retro_environment_t envCb;
@@ -533,7 +534,7 @@ size_t retro_serialize_size(void) {
 	if (!loaded) return 0;
 	if (!stateSize) {
 		core_attach_save();
-		stateSize = emu_state_max_size(&emu, second_state_max_size()) + CORE_COPY_HEAD;
+		stateSize = emu_state_max_size(&emu, CORE_BLOCK_IN_STATES ? second_state_max_size() : 0) + CORE_COPY_HEAD;
 	}
 	return stateSize;
 }
@@ -541,7 +542,14 @@ size_t retro_serialize_size(void) {
 /* the second screen's block for a state: a player's load's while the core
  * holds it, else second_state_save's (after a load the loaded one, until it
  * is put back; *own, to free); NULL (*n 0) if none or too big for a state */
+/* (游典) States without the second screen's block: its pictures (2.4 MB in The Minish Cap's) made each 上次退出
+ * and slot six times the game's, and 游典 syncs them to the cloud. After a load the second screen takes its
+ * picture again (GEN-7), as 游典's core always did; a state with a block (GBA DS's own) still loads with it. */
 static const void* core_block(void** own, size_t* n) {
+	if (!CORE_BLOCK_IN_STATES) {
+		*own = NULL, *n = 0;
+		return NULL;
+	}
 	*n = loadN;
 	*own = loadPending ? NULL : second_state_save(n);
 	const void* block = loadPending ? loadBlock : *own;
