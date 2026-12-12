@@ -14559,13 +14559,30 @@ static const MapProfile profiles[] = {
 		/* Pokémon FireRed, LeafGreen and Emerald (游典's fork): the party,
 		 * drawn live from the game's memory (src/poke.c,
 		 * docs/games/pokemon-gen3.md); the logo before there is one */
-		.codes = { "BPRE", "BPGE", "BPEE" },
+		.codes = { "BPRE", "BPGE" },
 		.title = "Pokémon FireRed / LeafGreen / Emerald",
 		.crop_w = GBA_W,
 		.crop_h = GBA_H,
 		.virt = poke_virt,
 		.liveView = poke_live_view,
 		.live = { { POKE_V_NEVER, 0xFF, 1, 1 } },
+		.logo = PK_LOGO_FRLG,
+		.logoPerRom = true, /* (each one's logo as GBA DS's own entry below takes it) */
+		.logoFor = pkLogos,
+		.nLogoFor = (int) (sizeof(pkLogos) / sizeof(pkLogos[0])),
+	},
+	{
+		.codes = { "BPEE" },
+		.title = "Pokémon FireRed / LeafGreen / Emerald",
+		.crop_w = GBA_W,
+		.crop_h = GBA_H,
+		.virt = poke_virt,
+		.liveView = poke_live_view,
+		.live = { { POKE_V_NEVER, 0xFF, 1, 1 } },
+		.logo = PK_LOGO_RSE3,
+		.logoPerRom = true, /* (each one's logo as GBA DS's own entry below takes it) */
+		.logoFor = pkLogos,
+		.nLogoFor = (int) (sizeof(pkLogos) / sizeof(pkLogos[0])),
 	},
 	{
 		/* Pokémon Ruby and Sapphire, USA and Japan (Chinese translations
@@ -14577,6 +14594,10 @@ static const MapProfile profiles[] = {
 		.virt = poke_virt,
 		.liveView = poke_live_view,
 		.live = { { POKE_V_NEVER, 0xFF, 1, 1 } },
+		.logo = PK_LOGO_RS4,
+		.logoPerRom = true, /* (each one's logo as GBA DS's own entry below takes it) */
+		.logoFor = pkLogos,
+		.nLogoFor = (int) (sizeof(pkLogos) / sizeof(pkLogos[0])),
 	},
 #ifdef GBADS_TEST_PROFILE
 	/* Not a game's profile: Pokemon Emerald's title screen, where START
