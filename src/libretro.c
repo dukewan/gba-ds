@@ -13,6 +13,9 @@
 #include "touch.h" /* (游典) */
 #include <libretro.h>
 #include <pthread.h>
+#ifdef __ANDROID__
+#include <dlfcn.h> /* (游典: core_state_dir) */
+#endif
 #include <stdint.h>
 #include <unistd.h>
 #include <errno.h>
@@ -123,6 +126,7 @@ static const MapProfile* pickProf; /* a compilation's profile (pick), else NULL 
 static char logoPng[1024];
 static uint8_t* logoPx;
 static int logoW, logoH;
+static int logoSub = 1; /* (游典) the frontend's logo: its pixels per GBA pixel, core_logo_decode */
 static uint32_t logoGen;
 static bool logoShown;
 
@@ -207,13 +211,23 @@ static void core_save_bmp(const uint32_t* px, int w, int h, const char* path) { 
 
 static bool core_logo_decode(void) {
 	int n;
-	if (!logoPx && logoPng[0]) logoPx = stbi_load(logoPng, &logoW, &logoH, &n, 4);
+	if (!logoPx && logoPng[0]) {
+		logoPx = stbi_load(logoPng, &logoW, &logoH, &n, 4);
+		/* (游典) the frontend's logo (core_take_logo) comes at full resolution (游典图鉴's, ~800 wide): at
+		 * most 200 x 100 GBA pixels, as the old core showed it; the extracted one is a GBA pixel each */
+		logoSub = 1;
+		if (logoPx && strstr(logoPng, "-own.png")) {
+			int a = (logoW + 199) / 200, b = (logoH + 99) / 100;
+			logoSub = a > b ? a : b;
+			if (logoSub < 1) logoSub = 1;
+		}
+	}
 	return logoPx != NULL;
 }
 static bool core_logo_load(LogoPic* p, int* sub) {
 	if (!core_logo_decode()) return false;
 	*p = (LogoPic) { logoPx, logoW, logoH, logoW * 4, NULL };
-	*sub = 1;
+	*sub = logoSub;
 	return true;
 }
 static void core_logo_free(LogoPic* p) { (void) p; } /* (kept until the game is unloaded) */
@@ -244,6 +258,20 @@ static void core_logo_start(void) {
 	if (make_dir(dir) && errno != EEXIST) {
 		core_log(RETRO_LOG_WARN, "GBA DS: can't make %s\n", dir);
 		return;
+	}
+	/* (游典) the frontend's logo for this game (游典图鉴's: the app's _handGbadsLogo leaves it at
+	 * <stateDir>/next_logo before each start), kept as logos/<CODE>-own.png and shown before the extracted
+	 * one: a translation's own title (the extracted one is the release's, or none for a ROM GBA DS doesn't
+	 * know). None handed over: an own logo kept from an earlier game with this code isn't this one's. */
+	char from[sizeof(cfg.stateDir) + 16], own[sizeof(dir) + 24];
+	snprintf(from, sizeof(from), "%s/next_logo", cfg.stateDir);
+	snprintf(own, sizeof(own), "%s/%.4s-own.png", dir, emu.gameCode);
+	if (!stat(from, &st)) rename(from, own);
+	else remove(own);
+	if (!stat(own, &st)) {
+		snprintf(logoPng, sizeof(logoPng), "%s", own);
+		if ((logoShown = core_logo_decode())) return;
+		remove(own);
 	}
 	logo_cache_path(cfg.stateDir, emu.gameCode, emu.romCrc, emu.fileCrc, logoPng, sizeof(logoPng));
 	if (!stat(logoPng, &st)) logoShown = core_logo_decode();
@@ -768,6 +796,18 @@ void retro_cheat_set(unsigned index, bool enabled, const char* code) {
 static void core_state_dir(void) {
 	const char* base = NULL;
 	stateDir[0] = 0;
+#ifdef __ANDROID__
+	/* (游典) beside the core, in 游典's own storage, as the old core kept it: not the member's saves,
+	 * which 云同步 goes through (a logo a game), and where the app hands over its logo (next_logo) */
+	Dl_info info;
+	if (dladdr((void*) retro_load_game, &info) && info.dli_fname) {
+		const char* slash = strrchr(info.dli_fname, '/');
+		if (slash && (size_t) snprintf(stateDir, sizeof(stateDir), "%.*s/gbads", (int) (slash - info.dli_fname), info.dli_fname) < sizeof(stateDir)) {
+			if (!make_dir(stateDir) || errno == EEXIST) return;
+		}
+		stateDir[0] = 0;
+	}
+#endif
 	if ((!envCb(RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY, &base) || !base || !base[0]) &&
 	    (!envCb(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &base) || !base || !base[0]))
 		return;
