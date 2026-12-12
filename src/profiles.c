@@ -2118,7 +2118,7 @@ static int fe_list(Emu* s, int max) {
 		for (int i = 0; i < 80 && emu_read16(s, l + fe_r->listScroll) / 16 < first; ++i) aw_tap(s, K_DOWN, 1);
 		aw_run(s, 0, 6);
 		if (!fe_list_still(s, l) || emu_read16(s, l + fe_r->listScroll) != first * 16) break;
-		memcpy(listPage[pages], s->fb, sizeof(listPage[pages]));
+		emu_fb_copy(s, listPage[pages]);
 		for (int r = 0; r < FE_LIST_ROWS; ++r) {
 			int i = first + r;
 			uint32_t ent = i < n ? emu_read32(s, fe_r->sorted + 4 * i) : 0;
@@ -4738,6 +4738,8 @@ static const char* gs_status_pages(Emu* s, bool (*walking)(Emu*), bool (*menu)(E
 
 static bool gs_battle_status(Emu* s) {
 	return emu_read8(s, GS_BMENU + GS_GER(s)) == 3;
+}
+
 /* (游典) the walking Status's pages as last taken (0: a battle's Status, or none yet), for a tap on its
  * party row (touch_gs.c) */
 static volatile int gsStatusPages;
@@ -4796,7 +4798,7 @@ static const char* gs_compose(Emu* s, const void* state, uint32_t* const* out, i
 		for (int y = 0; y < h && y < GBA_H; ++y) memcpy(&out[k][y * w], &gsPage[k][y * GBA_W], (w < GBA_W ? w : GBA_W) * sizeof(uint32_t));
 		gs_no_prompt_box(out[k], w);
 	}
-	gsStatusPages = n;
+	gsStatusPages = *nOut;
 	return NULL;
 }
 
@@ -4954,7 +4956,7 @@ static const char* gs2_compose(Emu* s, const void* state, uint32_t* const* out, 
 		gs_no_prompt_box(out[k], w);
 		gs2_black_corners(out[k], w, true);
 	}
-	gsStatusPages = n;
+	gsStatusPages = *nOut;
 	return NULL;
 }
 

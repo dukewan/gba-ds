@@ -8,7 +8,13 @@
 #include "hud.h"
 #include "logo.h"
 #include "second.h"
+#include "toggle.h"
+#include "poke.h"  /* (游典) */
+#include "touch.h" /* (游典) */
 #include <libretro.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <unistd.h>
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -28,6 +34,14 @@
 #define CORE_W (GBA_W * 2) /* two pixels to a GBA pixel */
 #define CORE_H (GBA_H * 4) /* the two screens stacked */
 #define CORE_HALF (CORE_H / 2)
+/* (游典) The Pokémon games' lower half (src/poke.c's pages, drawn at 480 wide): as tall as the lower screen's
+ * shape asks, 320 to 640 — the frontend says that screen's size (the variable gbads_lower_size, "WxH": not one
+ * of the core's options, 游典 answers it). Other games' is CORE_HALF. The frame is CORE_HALF + lowH tall. */
+#define LOW_MAX 640
+static bool pokeHi; /* the game has 游典's Pokémon pages (poke_supported) */
+static int lowH = CORE_HALF;
+#define FRAME_H (CORE_HALF + lowH)
+static int putH = CORE_HALF; /* (core_put's half: its height) */
 #define CORE_SAVE_SIZE 0x20000 /* GBA_SIZE_FLASH1M: the largest battery save */
 #define CORE_COPY_HEAD 20      /* room for the header of a state for run-ahead's second instance */
 
@@ -59,7 +73,7 @@ typedef struct {
 static CorePic mapPic, hudPic, combatPic; /* map: present's and presentGba's */
 static uint32_t* idlePx;                  /* second_idle_picture's */
 static int idleKind, idleW, idleH, idleSub;
-static uint32_t framePx[CORE_W * CORE_H]; /* the frame, when the frontend lends none */
+static uint32_t framePx[CORE_W * (CORE_HALF + LOW_MAX)]; /* the frame, when the frontend lends none */
 static int shownKind;                     /* the last frame's second screen (SHOWN_*), dimmed or not */
 static bool shownDim;
 static bool viewsCleared; /* the frontend presents no views, and the map is cleared */
@@ -261,12 +275,12 @@ static uint32_t core_dimmed(uint32_t p) {
 static void core_put(uint32_t* half, size_t pitchPx, const uint32_t* px, int w, int h, int k, uint32_t back, bool dim) {
 	static bool toldBig;
 	uint32_t row[CORE_W];
-	if (px && w > 0 && h > 0 && (k < 1 || k * w > CORE_W || k * h > CORE_HALF)) {
+	if (px && w > 0 && h > 0 && (k < 1 || k * w > CORE_W || k * h > putH)) {
 		if (!toldBig) toldBig = true, core_log(RETRO_LOG_WARN, "GBA DS: a %dx%d picture at %d to 1 is bigger than its half: not drawn\n", w, h, k);
 		px = NULL;
 	}
 	if (!px || w <= 0 || h <= 0) px = NULL, w = h = 0;
-	int x0 = (CORE_W - k * w) / 2, y0 = (CORE_HALF - k * h) / 2, y = 0;
+	int x0 = (CORE_W - k * w) / 2, y0 = (putH - k * h) / 2, y = 0;
 	if (dim) back = core_dimmed(back);
 	for (int x = 0; x < CORE_W; ++x) row[x] = back;
 	for (; y < y0; ++y) memcpy(half + y * pitchPx, row, sizeof(row));
@@ -280,7 +294,7 @@ static void core_put(uint32_t* half, size_t pitchPx, const uint32_t* px, int w, 
 		for (int j = 0; j < k; ++j, ++y) memcpy(half + y * pitchPx, row, sizeof(row));
 	}
 	for (int x = 0; x < CORE_W; ++x) row[x] = back;
-	for (; y < CORE_HALF; ++y) memcpy(half + y * pitchPx, row, sizeof(row));
+	for (; y < putH; ++y) memcpy(half + y * pitchPx, row, sizeof(row));
 }
 
 /* the two screens: the game at 2x in its half (the top one, or the bottom
@@ -289,10 +303,23 @@ static void core_put(uint32_t* half, size_t pitchPx, const uint32_t* px, int w, 
  * grey), the others at 2x on black, nothing black (a Game Boy game's: the
  * idle grey, GB-3) */
 static void core_draw(uint32_t* dst, size_t pitchPx) {
-	uint32_t* game = dst + (cfg.swap ? CORE_HALF * pitchPx : 0);
-	uint32_t* other = dst + (cfg.swap ? 0 : CORE_HALF * pitchPx);
+	bool swap = cfg.swap && !pokeHi; /* (游典: the Pokémon frame's lower half is its own height) */
+	uint32_t* game = dst + (swap ? CORE_HALF * pitchPx : 0);
+	uint32_t* other = dst + (swap ? 0 : CORE_HALF * pitchPx);
 	const CorePic* p = NULL;
+	putH = CORE_HALF;
 	core_put(game, pitchPx, emu_fb(&emu), GBA_W, GBA_H, 2, 0, false);
+	putH = lowH;
+	/* (游典) a Pokémon page, at its own 480 x lowH */
+	const uint32_t* page = pokeHi ? poke_page_hi() : NULL;
+	if (page) {
+		for (int y = 0; y < lowH; ++y) {
+			uint32_t* o = other + y * pitchPx;
+			const uint32_t* in = page + (size_t) y * CORE_W;
+			for (int x = 0; x < CORE_W; ++x) o[x] = shownDim ? core_dimmed(core_xrgb(in[x])) : core_xrgb(in[x]);
+		}
+		return;
+	}
 	if (shownKind == SHOWN_COMBAT) p = &combatPic;
 	else if (shownKind == SHOWN_HUD) p = &hudPic;
 	else if (shownKind == SHOWN_MAP) p = &mapPic;
@@ -305,8 +332,8 @@ static void core_draw(uint32_t* dst, size_t pitchPx) {
 /* where the frame goes: the frontend's memory when it lends a 480 x 640
  * XRGB8888 frame, else the core's own */
 static uint32_t* core_frame(size_t* pitchPx) {
-	struct retro_framebuffer fb = { .width = CORE_W, .height = CORE_H, .access_flags = RETRO_MEMORY_ACCESS_WRITE };
-	if (envCb(RETRO_ENVIRONMENT_GET_CURRENT_SOFTWARE_FRAMEBUFFER, &fb) && fb.data && fb.width == CORE_W && fb.height == CORE_H &&
+	struct retro_framebuffer fb = { .width = CORE_W, .height = (unsigned) FRAME_H, .access_flags = RETRO_MEMORY_ACCESS_WRITE };
+	if (envCb(RETRO_ENVIRONMENT_GET_CURRENT_SOFTWARE_FRAMEBUFFER, &fb) && fb.data && fb.width == CORE_W && fb.height == (unsigned) FRAME_H &&
 	    fb.format == RETRO_PIXEL_FORMAT_XRGB8888 && fb.pitch >= CORE_W * sizeof(uint32_t) && !(fb.pitch % sizeof(uint32_t))) {
 		*pitchPx = fb.pitch / sizeof(uint32_t);
 		return fb.data;
@@ -319,9 +346,9 @@ static uint32_t* core_frame(size_t* pitchPx) {
  * frontend presents them (a state load or run-ahead covered); else the map
  * cleared once */
 static void core_views(void) {
-	static const struct retro_video_view screens[2] = {
+	const struct retro_video_view screens[2] = {
 		{ 0, 0, CORE_W, CORE_HALF, 0, RETRO_VIDEO_VIEW_EYE_NONE, 0.0f },
-		{ 0, CORE_HALF, CORE_W, CORE_HALF, 1, RETRO_VIDEO_VIEW_EYE_NONE, 0.0f },
+		{ 0, CORE_HALF, CORE_W, (unsigned) lowH, 1, RETRO_VIDEO_VIEW_EYE_NONE, 0.0f },
 	};
 	unsigned status = 0;
 	if (!coreOpts.views || !envCb(RETRO_ENVIRONMENT_GET_VIDEO_VIEWS_STATUS, &status)) status = 0;
@@ -361,7 +388,7 @@ static void core_output(bool full) {
 	core_views();
 	uint32_t* dst = core_frame(&pitchPx);
 	core_draw(dst, pitchPx);
-	videoCb(dst, CORE_W, CORE_H, pitchPx * sizeof(*dst));
+	videoCb(dst, CORE_W, FRAME_H, pitchPx * sizeof(*dst));
 	core_audio(full);
 }
 
@@ -399,6 +426,32 @@ RETRO_API int retro_gbads_test_shown(bool* dim) {
 }
 
 /* ---- The libretro API */
+/* (游典) GBA DS logs to stderr (what the second screen did and why): on Android, where stderr goes nowhere, its
+ * lines go to the frontend's log as "[gbads] ..." (游典 reads them back). A desktop frontend's stderr is its
+ * own (its log callback may write there: read back here, it filled the pipe and every thread stood still). */
+static void* core_stderr_reader(void* arg) {
+	FILE* in = fdopen((int) (intptr_t) arg, "r");
+	char line[512];
+	while (in && fgets(line, sizeof(line), in)) {
+		line[strcspn(line, "\n")] = 0;
+		if (line[0] && logCb) logCb(RETRO_LOG_INFO, "[gbads] %s\n", line);
+	}
+	return NULL;
+}
+static void core_stderr_to_log(void) {
+#ifdef __ANDROID__
+	static bool done;
+	int fds[2];
+	if (done || pipe(fds) != 0) return;
+	done = true;
+	setvbuf(stderr, NULL, _IOLBF, 0);
+	dup2(fds[1], 2);
+	pthread_t t;
+	pthread_create(&t, NULL, core_stderr_reader, (void*) (intptr_t) fds[0]);
+	pthread_detach(t);
+#endif
+}
+
 void retro_set_environment(retro_environment_t cb) {
 	struct retro_log_callback logging;
 	envCb = cb;
@@ -411,7 +464,7 @@ void retro_set_audio_sample_batch(retro_audio_sample_batch_t cb) { audioBatchCb 
 void retro_set_input_poll(retro_input_poll_t cb) { inputPollCb = cb; }
 void retro_set_input_state(retro_input_state_t cb) { inputStateCb = cb; }
 
-void retro_init(void) {}
+void retro_init(void) { core_stderr_to_log(); }
 
 void retro_deinit(void) {
 	logo_shutdown();
@@ -432,7 +485,7 @@ void retro_get_system_info(struct retro_system_info* info) {
 void retro_get_system_av_info(struct retro_system_av_info* info) {
 	memset(info, 0, sizeof(*info));
 	audioRate = emu_audio_rate(&emu);
-	info->geometry = (struct retro_game_geometry) { CORE_W, CORE_H, CORE_W, CORE_H, 0.75f };
+	info->geometry = (struct retro_game_geometry) { CORE_W, FRAME_H, CORE_W, CORE_HALF + LOW_MAX, (float) CORE_W / FRAME_H };
 	info->timing = (struct retro_system_timing) { 16777216.0 / 280896.0, audioRate };
 }
 
@@ -718,7 +771,7 @@ static void core_state_dir(void) {
  * the ones a core sets (core_options: the options') */
 static void core_config(void) {
 	if (testCfgSet) cfg = testCfg;
-	else cfg = (Config) { .autoRotate = true }; /* (tallLive off: the two-screen views draw a game half this core doesn't; toggle off) */
+	else cfg = (Config) { .autoRotate = true, .toggle = true }; /* (tallLive off: the two-screen views draw a game half this core doesn't; the toggle on: 游典's taps on the second screen turn it, core_touch) */
 	snprintf(cfg.stateDir, sizeof(cfg.stateDir), "%s", stateDir);
 }
 
@@ -803,6 +856,22 @@ bool retro_load_game(const struct retro_game_info* game) {
 	core_logo_start();
 	core_idle_picture();
 	core_input_descriptors();
+	/* (游典) the Pokémon pages, laid out to the lower screen's shape without being stretched */
+	pokeHi = poke_supported(emu.gameCode), lowH = CORE_HALF;
+	if (pokeHi) {
+		struct retro_variable v = { "gbads_lower_size", NULL };
+		int lw = 0, lh = 0;
+		if (envCb(RETRO_ENVIRONMENT_GET_VARIABLE, &v) && v.value && sscanf(v.value, "%dx%d", &lw, &lh) == 2 && lw > 0 && lh > 0) {
+			int want = (CORE_W * lh + lw / 2) / lw;
+			lowH = want < CORE_HALF ? CORE_HALF : want > LOW_MAX ? LOW_MAX : want;
+		}
+		poke_set_page_height(lowH);
+		core_log(RETRO_LOG_INFO, "[gbads] Pokémon pages %dx%d (lower screen %s)\n", CORE_W, lowH, v.value ? v.value : "not told");
+	}
+	{
+		const MapProfile* lp = profile_find(emu.gameCode);
+		core_log(RETRO_LOG_INFO, "[gbads] %s (%s): %s\n", romPath, emu.gameCode, lp ? lp->title : "no second screen of its own: its logo");
+	}
 	audioRate = emu_audio_rate(&emu);
 	loaded = true, looping = false;
 	shownKind = SHOWN_OFF, shownDim = viewsCleared = false;
@@ -831,6 +900,43 @@ static void core_light_frame(void) {
 	core_output(false);
 }
 
+/* (游典) A tap on the second screen (the frame's lower half, a pointer): the Pokémon pages take it as theirs
+ * (src/poke.c); a game with taps of its own (src/touch*.c: a Fire Emblem unit, a Golden Sun member...) takes
+ * it, maybe asking for a page; else the pages turn as the toggle turns them (GEN-14), or the one picture is
+ * taken again now (a map that's fallen behind). Polled only for games with a second screen of their own, so
+ * other games' taps stay the frontend's. */
+static void core_show_page(int page) {
+	if (sec.mapRes.nFrames < 1) return;
+	sec.mapAnimStart = sec.frame, sec.pageOffset = page % sec.mapRes.nFrames;
+	sec.overDirty = sec.fadeUpload = true;
+}
+static void core_touch(void) {
+	static bool wasDown;
+	if (!pokeHi && !sec.mc && !touch_wanted(&emu)) {
+		wasDown = false;
+		return;
+	}
+	bool down = inputStateCb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_PRESSED);
+	int px = inputStateCb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_X);
+	int py = inputStateCb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_Y);
+	int fx = (px + 0x7FFF) * CORE_W / 0xFFFF, fy = (py + 0x7FFF) * FRAME_H / 0xFFFF - CORE_HALF;
+	down = down && fy >= 0;
+	if (pokeHi) poke_touch(fx, fy, down);
+	else if (down && !wasDown) {
+		if (touch_tap(&emu, second_page(), fx / 2, fy / 2)) {
+			if (touch_page() >= 0) core_show_page(touch_page());
+			else sec.refresh.forceMap = true;
+		} else if (toggle_ready()) {
+			toggle_press();
+		} else {
+			sec.refresh.forceMap = true;
+		}
+		fprintf(stderr, "frame %llu: second screen tapped at %d,%d, page %d of %d\n", (unsigned long long) sec.frame, fx / 2, fy / 2,
+		        second_page() + 1, sec.mapRes.nFrames);
+	}
+	wasDown = down;
+}
+
 void retro_run(void) {
 	if (!core_full_frame() && looping) { /* (the first frame is a full one: the module's loop starts there) */
 		core_light_frame();
@@ -842,7 +948,10 @@ void retro_run(void) {
 	core_logo_check();
 	core_player_load();
 	if (copyReset) copyReset = false, second_jump(), second_restarted(); /* (the first instance's reset, in the copy) */
-	second_run_frame(core_keys());
+	uint32_t keys = core_keys();
+	core_touch();
+	keys = pokeHi ? poke_player_keys(keys) | poke_keys() : keys | touch_keys(); /* (游典: what a tap pressed) */
+	second_run_frame(keys);
 	++sec.frame;
 	core_pick_check();
 	second_step(2);
@@ -862,6 +971,7 @@ void retro_unload_game(void) {
 	core_load_drop();
 	free(romPath), romPath = NULL;
 	pickProf = NULL, stateSize = 0;
+	pokeHi = false, lowH = CORE_HALF;
 	loadCounter = loadKind = copySent = copyCounter = 0;
 	loaded = looping = testCfgSet = saveGiven = copySaved = copyHasBlock = copyLatched = copyReset = false;
 }
