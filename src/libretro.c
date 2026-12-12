@@ -30,10 +30,12 @@
 #endif
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_PNG
+#define STBI_ONLY_JPEG /* (游典) 游典图鉴's logos: PNG, JPEG or WebP (core_logo_read) */
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
 #include "stb_image.h"
 #pragma GCC diagnostic pop
+#include "src/webp/decode.h"
 
 #define CORE_W (GBA_W * 2) /* two pixels to a GBA pixel */
 #define CORE_H (GBA_H * 4) /* the two screens stacked */
@@ -210,10 +212,31 @@ static void core_present_combat(const uint32_t* px) { core_keep(&combatPic, px, 
 static bool core_has_combat(void) { return hud.combatProf != NULL; }
 static void core_save_bmp(const uint32_t* px, int w, int h, const char* path) { (void) px, (void) w, (void) h, (void) path; }
 
-static bool core_logo_decode(void) {
+/* (游典) a logo's RGBA pixels (stbi_image_free's): PNG or JPEG by stb_image, WebP (told by its contents, as
+ * image.c does; 游典图鉴 serves some logos as WebP under any name) by libwebp's decoder, as the old core did */
+static uint8_t* core_logo_read(const char* path, int* w, int* h) {
 	int n;
+	uint8_t* px = stbi_load(path, w, h, &n, 4);
+	if (px) return px;
+	FILE* f = fopen(path, "rb");
+	if (!f) return NULL;
+	uint8_t* b = NULL;
+	long sz = fseek(f, 0, SEEK_END) ? -1 : ftell(f);
+	if (sz >= 12 && sz < (16L << 20) && !fseek(f, 0, SEEK_SET) && (b = malloc((size_t) sz)) && fread(b, 1, (size_t) sz, f) != (size_t) sz) free(b), b = NULL;
+	fclose(f);
+	if (!b) return NULL;
+	if (!memcmp(b, "RIFF", 4) && !memcmp(b + 8, "WEBP", 4)) {
+		uint8_t* wp = WebPDecodeRGBA(b, (size_t) sz, w, h);
+		if (wp && (px = malloc((size_t) *w * *h * 4))) memcpy(px, wp, (size_t) *w * *h * 4);
+		WebPFree(wp);
+	}
+	free(b);
+	return px;
+}
+
+static bool core_logo_decode(void) {
 	if (!logoPx && logoPng[0]) {
-		logoPx = stbi_load(logoPng, &logoW, &logoH, &n, 4);
+		logoPx = core_logo_read(logoPng, &logoW, &logoH);
 		/* (游典) the frontend's logo (core_take_logo) comes at full resolution (游典图鉴's, ~800 wide): at
 		 * most 200 x 100 GBA pixels, as the old core showed it; the extracted one is a GBA pixel each */
 		logoSub = 1;

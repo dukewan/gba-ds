@@ -22,6 +22,9 @@ set(S "${ROOT}/src")
 file(READ "${ROOT}/VERSION" GBADS_VERSION)
 string(STRIP "${GBADS_VERSION}" GBADS_VERSION)
 file(GLOB RZSTD_SRC "${ROOT}/third_party/rzstd/src/*.c")
+# (游典) libwebp's decoder: 游典图鉴's logos handed over by the app are WebP at times (core_logo_read)
+set(WEBP "${ROOT}/third_party/libwebp")
+file(GLOB WEBP_SRC "${WEBP}/src/dec/*.c" "${WEBP}/src/dsp/*.c" "${WEBP}/src/utils/*.c")
 add_library(gbads_libretro SHARED
 	${S}/libretro.c
 	# the module (MODULE_SRC) and the core it runs on (CORE_SRC, with 游典's files), src/logo.c
@@ -29,13 +32,13 @@ add_library(gbads_libretro SHARED
 	${S}/emu.c ${S}/patch.c ${S}/mapcap.c ${S}/profiles.c ${S}/logo_masks.c ${S}/climb.c ${S}/trace.c
 	${S}/poke.c ${S}/poke_data.c ${S}/touch.c ${S}/touch_gs.c ${S}/touch_more.c ${S}/touch_fe.c
 	${S}/logo.c
-	${RZSTD_SRC})
+	${RZSTD_SRC} ${WEBP_SRC})
 set_target_properties(gbads_libretro PROPERTIES C_STANDARD 11 C_EXTENSIONS ON PREFIX "")
 target_compile_options(gbads_libretro PRIVATE ${MGBA_DEFINES} -Wall -Wno-unused-parameter -Wno-unused-function -Wno-unused-variable
 	-Wno-missing-field-initializers -Werror=implicit-function-declaration -fvisibility=hidden)
 target_compile_definitions(gbads_libretro PRIVATE GBADS_VERSION="${GBADS_VERSION}-youdian" GBADS_LIBRETRO)
 target_include_directories(gbads_libretro PRIVATE "${MGBA_SRC}/include" "${MGBA_BUILD}/include" "${ROOT}/third_party/rzstd/include"
-	"${ROOT}/third_party/libretro" "${S}")
+	"${ROOT}/third_party/libretro" "${S}" "${WEBP}")
 if(APPLE)
 	# 游典's desktop App (a Mac): gbads_libretro.dylib — Apple's linker, only retro_* exported
 	set_target_properties(gbads_libretro PROPERTIES SUFFIX ".dylib")
