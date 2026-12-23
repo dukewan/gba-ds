@@ -1,0 +1,236 @@
+diff --git a/include/mgba/internal/gba/audio.h b/include/mgba/internal/gba/audio.h
+index fba5090bf..6a2d3d374 100644
+--- a/include/mgba/internal/gba/audio.h
++++ b/include/mgba/internal/gba/audio.h
+@@ -29,6 +29,8 @@ struct GBADMA;
+ extern const unsigned GBA_AUDIO_SAMPLES;
+ extern const int GBA_AUDIO_VOLUME_MAX;
+ 
++#define GBA_AUDIO_INTERP_TAPS 8
++
+ struct GBAAudioFIFO {
+ 	uint32_t fifo[GBA_AUDIO_FIFO_SIZE];
+ 	int fifoWrite;
+@@ -37,6 +39,12 @@ struct GBAAudioFIFO {
+ 	int internalRemaining;
+ 	int dmaSource;
+ 	int8_t samples[GBA_MAX_SAMPLES];
++
++	// The samples put between the game's own (gba-audio-interp.patch); not in savestates
++	int8_t history[GBA_AUDIO_INTERP_TAPS]; // the last ones played, oldest first
++	int32_t lastPop; // when the newest of them was
++	int32_t period; // cycles from one to the next; 0: not known, held as the hardware does
++	int16_t smooth[GBA_MAX_SAMPLES]; // samples, times 32, interpolated
+ };
+ 
+ DECL_BITFIELD(GBARegisterSOUNDCNT_HI, uint16_t);
+diff --git a/src/gba/audio.c b/src/gba/audio.c
+index d66065716..ee266b096 100644
+--- a/src/gba/audio.c
++++ b/src/gba/audio.c
+@@ -5,6 +5,8 @@
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ #include <mgba/internal/gba/audio.h>
+ 
++#include <math.h>
++
+ #include <mgba/internal/arm/macros.h>
+ #include <mgba/core/sync.h>
+ #include <mgba/internal/gba/dma.h>
+@@ -22,6 +24,15 @@ const int GBA_AUDIO_VOLUME_MAX = 0x100;
+ 
+ static const int SAMPLE_INTERVAL = GBA_ARM7TDMI_FREQUENCY / 0x4000;
+ 
++#define INTERP_PHASES 64
++#define INTERP_SLOWEST (GBA_ARM7TDMI_FREQUENCY / 2000)
++
++static int16_t _interpTable[INTERP_PHASES + 1][GBA_AUDIO_INTERP_TAPS];
++
++static void _interpInit(void);
++static void _interpHold(struct GBAAudioFIFO* channel);
++static void _interpFill(struct GBAAudio* audio, struct GBAAudioFIFO* channel, int first);
++
+ static int _applyBias(struct GBAAudio* audio, int sample);
+ static void _sample(struct mTiming* timing, void* user, uint32_t cyclesLate);
+ 
+@@ -30,6 +41,7 @@ void GBAAudioInit(struct GBAAudio* audio, size_t samples) {
+ 	audio->sampleEvent.name = "GBA Audio Sample";
+ 	audio->sampleEvent.callback = _sample;
+ 	audio->sampleEvent.priority = 0x18;
++	_interpInit();
+ 	audio->psg.p = NULL;
+ 	uint8_t* nr52 = (uint8_t*) &audio->p->memory.io[GBA_REG(SOUNDCNT_X)];
+ #ifdef __BIG_ENDIAN__
+@@ -69,6 +81,8 @@ void GBAAudioReset(struct GBAAudio* audio) {
+ 		audio->chA.samples[i] = 0;
+ 		audio->chB.samples[i] = 0;
+ 	}
++	_interpHold(&audio->chA);
++	_interpHold(&audio->chB);
+ 	audio->soundbias = 0x200;
+ 	audio->volume = 0;
+ 	audio->volumeChA = false;
+@@ -343,20 +357,94 @@ void GBAAudioSampleFIFO(struct GBAAudio* audio, int fifoId, int32_t cycles) {
+ 		channel->samples[i] = channel->internalSample;
+ 		__asm__ volatile("" ::: "memory"); /* keeps the loop from becoming a memset call, slower for a few bytes */
+ 	}
++	int32_t now = mTimingCurrentTime(&audio->p->timing) - cycles;
++	int32_t period = now - channel->lastPop;
++	channel->lastPop = now;
++	// Slower than any music (a sound starting again after a rest) or faster than what's put out: held
++	channel->period = period >= audio->sampleInterval && period <= (int32_t) INTERP_SLOWEST ? period : 0;
++	memmove(channel->history, channel->history + 1, GBA_AUDIO_INTERP_TAPS - 1);
++	channel->history[GBA_AUDIO_INTERP_TAPS - 1] = (int8_t) channel->internalSample;
++	// From the first put out at or after it: the one under way belongs to the samples before
++	int first = bits - until;
++	while (first < bits && audio->lastSample + first * audio->sampleInterval - now < 0) {
++		++first;
++	}
++	_interpFill(audio, channel, first);
+ 	if (channel->internalRemaining) {
+ 		channel->internalSample >>= 8;
+ 		--channel->internalRemaining;
+ 	}
+ }
+ 
+-static int _applyBias(struct GBAAudio* audio, int sample) {
+-	sample += GBARegisterSOUNDBIASGetBias(audio->soundbias);
+-	if (sample >= 0x400) {
+-		sample = 0x3FF;
+-	} else if (sample < 0) {
+-		sample = 0;
++// The game's samples are few (Sonic Advance: 10512 a second) and the hardware holds each until the
++// next: steps, whose edges are a harsh noise above the music, only 14 dB under it. A windowed sinc over
++// the last eight puts the ones between where the music would have them, four samples (0.4 ms) late.
++static void _interpInit(void) {
++	int phase;
++	for (phase = 0; phase <= INTERP_PHASES; ++phase) {
++		double weights[GBA_AUDIO_INTERP_TAPS];
++		double sum = 0;
++		int i;
++		for (i = 0; i < GBA_AUDIO_INTERP_TAPS; ++i) {
++			double d = i - (GBA_AUDIO_INTERP_TAPS / 2 - 1) - phase / (double) INTERP_PHASES;
++			double x = M_PI * 0.95 * d;
++			double u = d / (GBA_AUDIO_INTERP_TAPS / 2);
++			double window = fabs(u) >= 1 ? 0 : 0.42 + 0.5 * cos(M_PI * u) + 0.08 * cos(2 * M_PI * u);
++			weights[i] = (fabs(x) < 1e-9 ? 1 : sin(x) / x) * window;
++			sum += weights[i];
++		}
++		for (i = 0; i < GBA_AUDIO_INTERP_TAPS; ++i) {
++			_interpTable[phase][i] = lrint(weights[i] / sum * 0x4000);
++		}
++	}
++}
++
++// No samples known before the newest (a reset, a savestate): it is held until there are
++static void _interpHold(struct GBAAudioFIFO* channel) {
++	int i;
++	memset(channel->history, channel->samples[GBA_MAX_SAMPLES - 1], sizeof(channel->history));
++	channel->period = 0;
++	channel->lastPop = 0;
++	for (i = 0; i < GBA_MAX_SAMPLES; ++i) {
++		channel->smooth[i] = channel->samples[i] * 32;
+ 	}
+-	return ((sample - GBARegisterSOUNDBIASGetBias(audio->soundbias)) * audio->masterVolume * 3) >> 4;
++}
++
++static void _interpFill(struct GBAAudio* audio, struct GBAAudioFIFO* channel, int first) {
++	int bits = 2 << GBARegisterSOUNDBIASGetResolution(audio->soundbias);
++	int32_t time = audio->lastSample + first * audio->sampleInterval - channel->lastPop;
++	uint32_t scale = channel->period ? ((INTERP_PHASES << 16) / channel->period) : 0;
++	int i;
++	for (i = first; i < bits; ++i, time += audio->sampleInterval) {
++		// The next sample not come when it was due (the timer stopped): on the last one's place
++		int phase = !scale || time >= channel->period ? INTERP_PHASES : time <= 0 ? 0 : (time * (uint64_t) scale) >> 16;
++		const int16_t* weights = _interpTable[phase];
++		int sum = 0;
++		int t;
++		for (t = 0; t < GBA_AUDIO_INTERP_TAPS; ++t) {
++			sum += channel->history[t] * weights[t];
++		}
++		channel->smooth[i] = sum >> 9;
++	}
++}
++
++// sample: times 32
++static int _applyBias(struct GBAAudio* audio, int sample) {
++	int bias = GBARegisterSOUNDBIASGetBias(audio->soundbias);
++	int low = -bias;
++	int high = 0x3FF - bias;
++	if (bias == 0x200) {
++		// Room above the hardware's ten bits: music, drums and an effect at once go a little over
++		// them, and the tops cut flat are heard as a crackle. 682 is a full 16-bit sample below.
++		low = -682;
++		high = 682;
++	}
++	if (sample > high * 32) {
++		sample = high * 32;
++	} else if (sample < low * 32) {
++		sample = low * 32;
++	}
++	return (sample * audio->masterVolume * 3) >> 9;
+ }
+ 
+ void GBAAudioSample(struct GBAAudio* audio, int32_t timestamp) {
+@@ -370,8 +458,8 @@ void GBAAudioSample(struct GBAAudio* audio, int32_t timestamp) {
+ 	uint32_t psgLastKey = 0;
+ 	bool psgValid = false;
+ 	for (sample = audio->sampleIndex; timestamp >= audio->sampleInterval && sample < maxSample; ++sample, timestamp -= audio->sampleInterval) {
+-		int16_t sampleLeft = 0;
+-		int16_t sampleRight = 0;
++		int sampleLeft = 0;
++		int sampleRight = 0;
+ 		int psgShift = 4 - audio->volume;
+ 		GBAudioRunSample(&audio->psg, sample * audio->sampleInterval + audio->lastSample);
+ 		uint32_t psgKey = (uint8_t) audio->psg.ch1.sample | (uint8_t) audio->psg.ch2.sample << 8 |
+@@ -383,26 +471,26 @@ void GBAAudioSample(struct GBAAudio* audio, int32_t timestamp) {
+ 		}
+ 		sampleLeft = psgLeft;
+ 		sampleRight = psgRight;
+-		sampleLeft >>= psgShift;
+-		sampleRight >>= psgShift;
++		sampleLeft = (sampleLeft >> psgShift) * 32;
++		sampleRight = (sampleRight >> psgShift) * 32;
+ 
+ 		if (!audio->forceDisableChA) {
+ 			if (audio->chALeft) {
+-				sampleLeft += (audio->chA.samples[sample] << 2) >> !audio->volumeChA;
++				sampleLeft += (audio->chA.smooth[sample] * 4) >> !audio->volumeChA;
+ 			}
+ 
+ 			if (audio->chARight) {
+-				sampleRight += (audio->chA.samples[sample] << 2) >> !audio->volumeChA;
++				sampleRight += (audio->chA.smooth[sample] * 4) >> !audio->volumeChA;
+ 			}
+ 		}
+ 
+ 		if (!audio->forceDisableChB) {
+ 			if (audio->chBLeft) {
+-				sampleLeft += (audio->chB.samples[sample] << 2) >> !audio->volumeChB;
++				sampleLeft += (audio->chB.smooth[sample] * 4) >> !audio->volumeChB;
+ 			}
+ 
+ 			if (audio->chBRight) {
+-				sampleRight += (audio->chB.samples[sample] << 2) >> !audio->volumeChB;
++				sampleRight += (audio->chB.smooth[sample] * 4) >> !audio->volumeChB;
+ 			}
+ 		}
+ 
+@@ -435,6 +523,8 @@ static void _sample(struct mTiming* timing, void* user, uint32_t cyclesLate) {
+ 	int samples = 2 << GBARegisterSOUNDBIASGetResolution(audio->soundbias);
+ 	_fillSamples(audio->chA.samples, audio->chA.samples[samples - 1]);
+ 	_fillSamples(audio->chB.samples, audio->chB.samples[samples - 1]);
++	_interpFill(audio, &audio->chA, 0);
++	_interpFill(audio, &audio->chB, 0);
+ 
+ 	mCoreSyncLockAudio(audio->p->sync);
+ 	mAudioBufferWrite(&audio->psg.buffer, (int16_t*) audio->currentSamples, samples);
+@@ -546,6 +636,8 @@ void GBAAudioDeserialize(struct GBAAudio* audio, const struct GBASerializedState
+ 		LOAD_16(audio->currentSamples[i].right, 0, &state->currentSamples[i].right);
+ 	}
+ 	LOAD_32(audio->lastSample, 0, &state->audio.lastSample);
++	_interpHold(&audio->chA);
++	_interpHold(&audio->chB);
+ 
+ 	int readA = 0;
+ 	int readB = 0;
