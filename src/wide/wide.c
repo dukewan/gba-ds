@@ -1216,6 +1216,8 @@ static void maps(struct GBAVideoSoftwareRenderer* renderer) {
 			/* one that ends inside a block is a small one drawn on nothing: nothing it is */
 			lone[0] = (first & 15) != 0;
 			lone[1] = (last & 15) != 0;
+			/* Castlevania's menus: a page of one screen standing at its corner; its frame isn't a room's wall */
+			const bool page = game->tile == castleTile && castle[n].width == 8 && !bg->fullX && !bg->fullY;
 			first >>= 3;
 			last = ((last + 7) >> 3) - 1;
 			/* (unless its edge is the same all the way down: then that is what it's drawn on) */
@@ -1228,6 +1230,8 @@ static void maps(struct GBAVideoSoftwareRenderer* renderer) {
 				lone[0] = lone[0] && !plain[0];
 				lone[1] = lone[1] && !plain[1];
 			}
+			lone[0] = lone[0] || page;
+			lone[1] = lone[1] || page;
 		}
 		for (y = top; y < top + 21; ++y) {
 			for (x = left - 6; x < left + 37; ++x) {
