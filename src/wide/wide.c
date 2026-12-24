@@ -1126,6 +1126,40 @@ static void still(struct GBAVideoSoftwareRenderer* renderer) {
 
 /* Before a frame's first line: the sides of the BGs from the level's own map. The 240 in the middle stay as the
  * game put them in VRAM, and a frame whose VRAM isn't a piece of that map (a menu, a battle) isn't wide. */
+/* The screen's rows of tiles where Golden Sun's room ends in the dark on every layer, at its left and right: nothing
+ * goes on beside those. Repeated, a room's outer wall with the dark behind it was a row of thin stripes. */
+static void ends(const struct GBAVideoSoftwareRenderer* renderer, bool dark[2][21]) {
+	int n, side, y, i;
+	memset(dark, game->tile == goldenSun, 2 * 21 * sizeof(bool));
+	for (n = 1; n < 4 && game->tile == goldenSun; ++n) {
+		const struct GBAVideoSoftwareBackground* bg = &renderer->bg[n];
+		const int words = bg->multipalette ? 4 : 2;
+		int edge[2];
+		if (!(renderer->dispcnt & (0x100 << n))) {
+			continue;
+		}
+		if (!goldenSunRoom(board, renderer, n, &edge[0], &edge[1])) {
+			memset(dark, 0, 2 * 21 * sizeof(bool));
+			return;
+		}
+		edge[0] >>= 3;
+		edge[1] = ((edge[1] + 7) >> 3) - 1;
+		for (side = 0; side < 2; ++side) {
+			for (y = 0; y < 21; ++y) {
+				const uint16_t entry = goldenSun(board, n, edge[side], ((int16_t) bg->fullY >> 3) + y);
+				const uint32_t tile = (bg->charBase >> 1) + (entry & 0x3FF) * words * 8;
+				/* (its outermost pixel, the other end of the tile when that is mirrored) */
+				const int x = (side == 1) != !!(entry & 0x400) ? 7 : 0;
+				for (i = 0; i < 8 && dark[side][y] && tile + words * 8 <= 0x8000; ++i) {
+					const uint16_t at = renderer->d.vram[tile + i * words + (bg->multipalette ? x >> 1 : x >> 2)];
+					const int color = bg->multipalette ? at >> (x & 1) * 8 & 0xFF : at >> (x & 3) * 4 & 0xF;
+					dark[side][y] = !color || !(renderer->d.palette[(bg->multipalette ? 0 : (entry >> 12) * 16) + color] & 0x7FFF);
+				}
+			}
+		}
+	}
+}
+
 static void maps(struct GBAVideoSoftwareRenderer* renderer) {
 	unsigned from = 0;
 	bool whole = true, beside = false;
@@ -1134,6 +1168,8 @@ static void maps(struct GBAVideoSoftwareRenderer* renderer) {
 	if (!game || !game->tile || !board || (renderer->dispcnt & 0x87) > 1 || covered(renderer)) {
 		return;
 	}
+	bool dark[2][21];
+	ends(renderer, dark);
 	for (n = 0; n < 4; ++n) {
 		const struct GBAVideoSoftwareBackground* bg = &renderer->bg[n];
 		if (!(renderer->dispcnt & (0x100 << n)) || (game->never & (1 << n)) || (bg->size & 1) || ((renderer->dispcnt & 7) == 1 && n > 1)) {
@@ -1200,7 +1236,7 @@ static void maps(struct GBAVideoSoftwareRenderer* renderer) {
 				uint16_t entry;
 				if (shown) {
 					entry = vram[(y & 31) * 32 + (x & 31)];
-				} else if ((x < first && lone[0]) || (x > last && lone[1])) {
+				} else if ((x < first && (lone[0] || dark[0][y - top])) || (x > last && (lone[1] || dark[1][y - top]))) {
 					entry = game->tile(board, n, -1, y);
 				} else {
 					entry = game->tile(board, n, x < first ? first + (x & 1) : x > last ? last - (~x & 1) : x, y);
