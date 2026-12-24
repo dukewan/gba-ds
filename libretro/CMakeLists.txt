@@ -32,6 +32,7 @@ add_library(gbads_libretro SHARED
 	${S}/emu.c ${S}/patch.c ${S}/mapcap.c ${S}/profiles.c ${S}/logo_masks.c ${S}/climb.c ${S}/trace.c
 	${S}/poke.c ${S}/poke_data.c ${S}/touch.c ${S}/touch_gs.c ${S}/touch_more.c ${S}/touch_fe.c
 	${S}/logo.c
+	${S}/wide/wide.c
 	${RZSTD_SRC} ${WEBP_SRC})
 set_target_properties(gbads_libretro PROPERTIES C_STANDARD 11 C_EXTENSIONS ON PREFIX "")
 target_compile_options(gbads_libretro PRIVATE ${MGBA_DEFINES} -Wall -Wno-unused-parameter -Wno-unused-function -Wno-unused-variable

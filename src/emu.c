@@ -12,6 +12,7 @@
 #include <mgba/internal/gba/io.h>
 #undef GBA_H
 #include "emu.h"
+#include "wide/wide.h" /* (游典) */
 
 #include <mgba/core/core.h>
 #include <mgba/core/cheats.h>
@@ -611,6 +612,10 @@ void emu_set_gyro(Emu* e, int32_t value) {
 static void gb_border_snapshot(Emu* e);
 
 static void rom_small_gpio(Emu* e); /* (issue #36: below) */
+int emu_wide_most;
+bool emu_wide_can;
+static bool widePatched; /* the game played has its wide patch in: its hidden copies take it too */
+
 bool emu_open(Emu* e, const char* romPath, const char* savePath, bool audio) {
 	double tOpen = trace_ms();
 	memset(e, 0, sizeof(*e));
@@ -784,6 +789,27 @@ bool emu_open(Emu* e, const char* romPath, const char* savePath, bool audio) {
 			e->core->loadBIOS(e->core, bvf, 0);
 		}
 	}
+	/* (游典) widescreen: before the reset. The copies stay 240 wide. */
+	if (audio) {
+		widePatched = false;
+		emu_wide_can = ydWideCan(e->core);
+		const char* what = emu_wide_most > 0 && emu_wide_can ? ydWideLoad(e->core) : NULL;
+		if (what) {
+			int extra = ydWideExtra();
+			if (extra > emu_wide_most) extra = emu_wide_most;
+			e->wideFb = calloc((size_t) (GBA_W + 2 * extra) * GBA_H, sizeof(uint32_t));
+			if (e->wideFb) {
+				e->wideExtra = extra;
+				widePatched = !strncmp(what, "patch:", 6);
+				mCoreConfigSetIntValue(&e->core->config, "gba.wideExtra", extra);
+				e->core->reloadConfigOption(e->core, "gba.wideExtra", &e->core->config);
+				e->core->setVideoBuffer(e->core, (mColor*) e->wideFb, GBA_W + 2 * extra);
+			}
+		}
+		if (emu_wide_most > 0) fprintf(stderr, "wide: %s, %d columns a side\n", what ? what : "not this game", e->wideExtra);
+	} else if (widePatched && e->platform == mPLATFORM_GBA) {
+		ydWideCopy(e->core);
+	}
 	rom_small_gpio(e); /* (issue #36) */
 	e->core->reset(e->core);
 	if (e->gbBorder) gb_border_snapshot(e);
@@ -876,6 +902,8 @@ void emu_close(Emu* e) {
 		e->core->deinit(e->core);
 		e->core = NULL;
 	}
+	free(e->wideFb);
+	e->wideFb = NULL, e->wideExtra = 0;
 	free(e->fbRaw);
 	e->fbRaw = NULL;
 	free(e->sgbFb);
@@ -934,7 +962,12 @@ void emu_frame(Emu* e, uint32_t keys) {
 	if (emu_cancelled(e)) return;
 	++e->frames;
 	e->core->setKeys(e->core, keys);
+	if (e->wideExtra) ydWideFrame(e->core);
 	e->core->runFrame(e->core);
+	if (e->wideExtra) { /* (游典) the middle, where everything else looks */
+		const int w = GBA_W + 2 * e->wideExtra;
+		for (int y = 0; y < GBA_H; ++y) memcpy(e->fbRaw + y * GBA_W, e->wideFb + y * w + e->wideExtra, GBA_W * sizeof(uint32_t));
+	}
 	if (e->rumble) {
 		EmuRumble* r = (EmuRumble*) e->rumble;
 		if (r->gbpAge < GBP_RUMBLE_FRAMES) ++r->gbpAge;
@@ -1783,7 +1816,7 @@ static void filtered_draw_scanline(struct GBAVideoRenderer* renderer, int y) {
 			}
 			table = placed;
 		}
-		int n = GBAVideoRendererCleanOAM(table, sw->sprites, sw->objOffsetY);
+		int n = GBAVideoRendererCleanOAMWide(table, sw->sprites, sw->objOffsetY, sw->xOrigin) /* (游典: a wide frame's sides too) */;
 		int kept = 0;
 		if (s->grouped && !s->keepOnly) {
 			hide_grouped(s, sw->sprites, n);
@@ -1804,7 +1837,10 @@ static void filtered_draw_scanline(struct GBAVideoRenderer* renderer, int y) {
 		sw->oamMax = kept;
 		sw->oamDirty = false;
 	}
+	const int origin = sw->xOrigin;
 	s->orig(renderer, y);
+	/* (游典) the frame turned wide, or no longer, at its first line: the renderer made its own list then */
+	if (sw->xOrigin != origin) sw->oamDirty = true;
 }
 
 /* (a list changed: its lines drawn again too. The renderer keeps a line until

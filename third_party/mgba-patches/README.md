@@ -1,6 +1,6 @@
 # Patches on mGBA
 
-Twelve patches to mGBA's own sources (commit `MGBA_COMMIT` in `scripts/mgba-options.sh`),
+Thirteen patches to mGBA's own sources (commit `MGBA_COMMIT` in `scripts/mgba-options.sh`),
 applied in `series` order by `mgba_patch` in that file after each build script clones mGBA:
 the desktop build (`scripts/setup-host.sh`), the Linux zip (`build-rocknix.sh`), Android
 (`build-android.sh`), the libretro core (`build-libretro.sh`) and the web build (`build-web.sh`).
@@ -30,6 +30,7 @@ so they are under mGBA's licence, MPL-2.0.
 | `cpu-speed.patch` | GBA DS's own (Dec 3, 2026): `ARMCore.cycleScale`, each instruction counted at that many 256ths of its cycles (0, the default: as mGBA), so the CPU runs faster against the screen, sound and timers. emu.c `emu_set_cpu_speed`, from a profile's `cpuSpeed` (Grand Theft Auto Advance: 150%). The cores' states don't keep it. |
 | `rewind-pending-diff.patch` | GBA DS's own (Dec 10, 2026, issue #156, the cause and the fix found by cmyksoda), a fix: mGBA works out each rewind state's difference from the one before on a thread of its own, and when that thread hadn't run by the next state (a busy machine), that difference was never made; or, when it hadn't run by the first step back, it was made later from the wrong pair of states. Each state is rebuilt from the next one by these differences, so all those before the gap came back wrong, or the game ran garbage, and the buffer held fewer states than were saved. mCoreRewindAppend and mCoreRewindRestore now make a difference still owed before anything else. `make module-check` checks it. Upstream mGBA has the bug too (master, Dec 10, 2026, as the issue says). |
 | `gba-audio-interp.patch` | 游典's own (Dec 22, 2026): the two DirectSound channels' samples interpolated (a windowed sinc over eight, some 0.4 ms late) where the hardware holds each until the next, and room above the mix's ten bits (682 for 512, a full 16-bit sample below) before it is cut. Sonic Advance plays 10512 samples a second: their steps were a noise only some 14 dB under the music, and the drums with the PSG and an effect went over the ten bits (「爆音」). The game, its pictures and the number of samples stay the same; savestates too |
+| `gba-wide.patch` | 游典's own (Dec 23, 2026): the software renderer drawing more columns on each side (`gba.wideExtra`, 0: as it was), from pokemon-gba-widescreen (Pokémon Fulldex) and 游典's mGBA (branch `youdian-wide`). What makes a game's sides right is `src/wide` (its patches and maps). Only the game being played is drawn wide: `Emu.wideFb` has all of it, `fbRaw` its middle 240, so the second screen's module sees a GBA's picture as ever |
 
 The order matters: `gba-jump-inline` and `gba-stall-closed-form` apply only on top of
 `gba-fast-memory`.

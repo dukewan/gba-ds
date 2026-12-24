@@ -10,3 +10,4 @@ cpu-speed.patch
 gba-dma-fifo-state.patch
 rewind-pending-diff.patch
 gba-audio-interp.patch
+gba-wide.patch

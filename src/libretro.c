@@ -47,6 +47,11 @@
 static bool pokeHi; /* the game has 游典's Pokémon pages (poke_supported) */
 static int lowH = CORE_HALF;
 #define FRAME_H (CORE_HALF + lowH)
+/* (游典) GBA widescreen (src/wide): the frame is wider by the game's sides at 2x; the lower half keeps its 480 in the
+ * middle of it, black beside, and the player shows only those. */
+#define WIDE_MOST 22
+#define CORE_W_MAX (CORE_W + 4 * WIDE_MOST)
+static int coreW = CORE_W;
 static int putH = CORE_HALF; /* (core_put's half: its height) */
 #define CORE_SAVE_SIZE 0x20000 /* GBA_SIZE_FLASH1M: the largest battery save */
 #define CORE_BLOCK_IN_STATES 0 /* (游典: see core_block) */
@@ -80,7 +85,7 @@ typedef struct {
 static CorePic mapPic, hudPic, combatPic; /* map: present's and presentGba's */
 static uint32_t* idlePx;                  /* second_idle_picture's */
 static int idleKind, idleW, idleH, idleSub;
-static uint32_t framePx[CORE_W * (CORE_HALF + LOW_MAX)]; /* the frame, when the frontend lends none */
+static uint32_t framePx[CORE_W_MAX * (CORE_HALF + LOW_MAX)]; /* the frame, when the frontend lends none */
 static int shownKind;                     /* the last frame's second screen (SHOWN_*), dimmed or not */
 static bool shownDim;
 static bool viewsCleared; /* the frontend presents no views, and the map is cleared */
@@ -357,16 +362,16 @@ static uint32_t core_dimmed(uint32_t p) {
  * written. A picture bigger than the half isn't drawn (said once). */
 static void core_put(uint32_t* half, size_t pitchPx, const uint32_t* px, int w, int h, int k, uint32_t back, bool dim) {
 	static bool toldBig;
-	uint32_t row[CORE_W];
-	if (px && w > 0 && h > 0 && (k < 1 || k * w > CORE_W || k * h > putH)) {
+	uint32_t row[CORE_W_MAX];
+	if (px && w > 0 && h > 0 && (k < 1 || k * w > coreW || k * h > putH)) {
 		if (!toldBig) toldBig = true, core_log(RETRO_LOG_WARN, "GBA DS: a %dx%d picture at %d to 1 is bigger than its half: not drawn\n", w, h, k);
 		px = NULL;
 	}
 	if (!px || w <= 0 || h <= 0) px = NULL, w = h = 0;
-	int x0 = (CORE_W - k * w) / 2, y0 = (putH - k * h) / 2, y = 0;
+	int x0 = (coreW - k * w) / 2, y0 = (putH - k * h) / 2, y = 0;
 	if (dim) back = core_dimmed(back);
-	for (int x = 0; x < CORE_W; ++x) row[x] = back;
-	for (; y < y0; ++y) memcpy(half + y * pitchPx, row, sizeof(row));
+	for (int x = 0; x < coreW; ++x) row[x] = back;
+	for (; y < y0; ++y) memcpy(half + y * pitchPx, row, (size_t) coreW * sizeof(*row));
 	for (int sy = 0; sy < h; ++sy) {
 		const uint32_t* s = px + (size_t) sy * w;
 		for (int sx = 0; sx < w; ++sx) {
@@ -374,10 +379,10 @@ static void core_put(uint32_t* half, size_t pitchPx, const uint32_t* px, int w, 
 			if (dim) p = core_dimmed(p);
 			for (int j = 0; j < k; ++j) row[x0 + sx * k + j] = p;
 		}
-		for (int j = 0; j < k; ++j, ++y) memcpy(half + y * pitchPx, row, sizeof(row));
+		for (int j = 0; j < k; ++j, ++y) memcpy(half + y * pitchPx, row, (size_t) coreW * sizeof(*row));
 	}
-	for (int x = 0; x < CORE_W; ++x) row[x] = back;
-	for (; y < putH; ++y) memcpy(half + y * pitchPx, row, sizeof(row));
+	for (int x = 0; x < coreW; ++x) row[x] = back;
+	for (; y < putH; ++y) memcpy(half + y * pitchPx, row, (size_t) coreW * sizeof(*row));
 }
 
 /* the two screens: the game at 2x in its half (the top one, or the bottom
@@ -393,13 +398,22 @@ static void core_draw(uint32_t* dst, size_t pitchPx) {
 	putH = CORE_HALF;
 	/* (游典) a live two-screen view (Pokémon Pinball's table, Sonic Pinball Party's, DK: King of Swing's level):
 	 * the game's half is the view's (twins.c), the other half comes as presentGba, as the old core drew it */
-	core_put(game, pitchPx, tallLive ? (cfg.swap ? tallBot : tallTop) : emu_fb(&emu), GBA_W, GBA_H, 2, 0, false);
+	if (emu.wideExtra && !tallLive) {
+		/* the sides as the core drew them, the middle as the module left it (its own pieces on it) */
+		static uint32_t all[(GBA_W + 2 * WIDE_MOST) * GBA_H];
+		const int w = GBA_W + 2 * emu.wideExtra;
+		memcpy(all, emu.wideFb, (size_t) w * GBA_H * sizeof(*all));
+		for (int y = 0; y < GBA_H; ++y) memcpy(all + y * w + emu.wideExtra, emu_fb(&emu) + y * GBA_W, GBA_W * sizeof(*all));
+		core_put(game, pitchPx, all, w, GBA_H, 2, 0, false);
+	} else core_put(game, pitchPx, tallLive ? (cfg.swap ? tallBot : tallTop) : emu_fb(&emu), GBA_W, GBA_H, 2, 0, false);
 	putH = lowH;
 	/* (游典) a Pokémon page, at its own 480 x lowH */
 	const uint32_t* page = pokeHi ? poke_page_hi() : NULL;
 	if (page) {
 		for (int y = 0; y < lowH; ++y) {
 			uint32_t* o = other + y * pitchPx;
+			const int side = (coreW - CORE_W) / 2;
+			if (side) memset(o, 0, (size_t) coreW * sizeof(*o)), o += side;
 			const uint32_t* in = page + (size_t) y * CORE_W;
 			for (int x = 0; x < CORE_W; ++x) o[x] = shownDim ? core_dimmed(core_xrgb(in[x])) : core_xrgb(in[x]);
 		}
@@ -417,13 +431,13 @@ static void core_draw(uint32_t* dst, size_t pitchPx) {
 /* where the frame goes: the frontend's memory when it lends a 480 x 640
  * XRGB8888 frame, else the core's own */
 static uint32_t* core_frame(size_t* pitchPx) {
-	struct retro_framebuffer fb = { .width = CORE_W, .height = (unsigned) FRAME_H, .access_flags = RETRO_MEMORY_ACCESS_WRITE };
-	if (envCb(RETRO_ENVIRONMENT_GET_CURRENT_SOFTWARE_FRAMEBUFFER, &fb) && fb.data && fb.width == CORE_W && fb.height == (unsigned) FRAME_H &&
-	    fb.format == RETRO_PIXEL_FORMAT_XRGB8888 && fb.pitch >= CORE_W * sizeof(uint32_t) && !(fb.pitch % sizeof(uint32_t))) {
+	struct retro_framebuffer fb = { .width = (unsigned) coreW, .height = (unsigned) FRAME_H, .access_flags = RETRO_MEMORY_ACCESS_WRITE };
+	if (envCb(RETRO_ENVIRONMENT_GET_CURRENT_SOFTWARE_FRAMEBUFFER, &fb) && fb.data && fb.width == (unsigned) coreW && fb.height == (unsigned) FRAME_H &&
+	    fb.format == RETRO_PIXEL_FORMAT_XRGB8888 && fb.pitch >= coreW * sizeof(uint32_t) && !(fb.pitch % sizeof(uint32_t))) {
 		*pitchPx = fb.pitch / sizeof(uint32_t);
 		return fb.data;
 	}
-	*pitchPx = CORE_W;
+	*pitchPx = coreW;
 	return framePx;
 }
 
@@ -432,8 +446,8 @@ static uint32_t* core_frame(size_t* pitchPx) {
  * cleared once */
 static void core_views(void) {
 	const struct retro_video_view screens[2] = {
-		{ 0, 0, CORE_W, CORE_HALF, 0, RETRO_VIDEO_VIEW_EYE_NONE, 0.0f },
-		{ 0, CORE_HALF, CORE_W, (unsigned) lowH, 1, RETRO_VIDEO_VIEW_EYE_NONE, 0.0f },
+		{ 0, 0, (unsigned) coreW, CORE_HALF, 0, RETRO_VIDEO_VIEW_EYE_NONE, 0.0f },
+		{ (unsigned) (coreW - CORE_W) / 2, CORE_HALF, CORE_W, (unsigned) lowH, 1, RETRO_VIDEO_VIEW_EYE_NONE, 0.0f },
 	};
 	unsigned status = 0;
 	if (!coreOpts.views || !envCb(RETRO_ENVIRONMENT_GET_VIDEO_VIEWS_STATUS, &status)) status = 0;
@@ -473,7 +487,7 @@ static void core_output(bool full) {
 	core_views();
 	uint32_t* dst = core_frame(&pitchPx);
 	core_draw(dst, pitchPx);
-	videoCb(dst, CORE_W, FRAME_H, pitchPx * sizeof(*dst));
+	videoCb(dst, (unsigned) coreW, FRAME_H, pitchPx * sizeof(*dst));
 	core_audio(full);
 }
 
@@ -570,7 +584,7 @@ void retro_get_system_info(struct retro_system_info* info) {
 void retro_get_system_av_info(struct retro_system_av_info* info) {
 	memset(info, 0, sizeof(*info));
 	audioRate = emu_audio_rate(&emu);
-	info->geometry = (struct retro_game_geometry) { CORE_W, FRAME_H, CORE_W, CORE_HALF + LOW_MAX, (float) CORE_W / FRAME_H };
+	info->geometry = (struct retro_game_geometry) { (unsigned) coreW, FRAME_H, CORE_W_MAX, CORE_HALF + LOW_MAX, (float) coreW / FRAME_H };
 	info->timing = (struct retro_system_timing) { 16777216.0 / 280896.0, audioRate };
 }
 
@@ -935,12 +949,21 @@ bool retro_load_game(const struct retro_game_info* game) {
 	core_config();
 	core_options(true);
 	profile_set_rom(NULL, 0);
+	const char* wideTo = core_option("youdian_gba_wide");
+	/* (not with the game on the lower half: the player shows only the middle of that one) */
+	emu_wide_most = cfg.swap || !wideTo || !strcmp(wideTo, "OFF") ? 0 : !strcmp(wideTo, "16:10") ? 8 : !strcmp(wideTo, "17:10") ? 16 : WIDE_MOST;
 	if (!(romPath = strdup(game->path)) || !emu_open(&emu, romPath, NULL, true)) {
 		core_log(RETRO_LOG_ERROR, "GBA DS: can't open %s\n", game->path);
 		free(romPath), romPath = NULL;
 		return false;
 	}
 	profile_set_rom(emu.gameCode, emu.romCrc);
+	coreW = CORE_W + 4 * emu.wideExtra;
+	{
+		/* (hidden for a game that can't: the player shows its switch by that, as with 游典's mGBA) */
+		struct retro_core_option_display shown = { "youdian_gba_wide", emu_wide_can };
+		envCb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &shown);
+	}
 	memset(saveRam, 0xFF, sizeof(saveRam));
 	saveGiven = false;
 	sec.emu = &emu, sec.cfg = &cfg, sec.debug = getenv("GBADS_DEBUG") != NULL, sec.romPath = romPath;
@@ -1023,7 +1046,7 @@ static void core_touch(void) {
 	bool down = inputStateCb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_PRESSED);
 	int px = inputStateCb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_X);
 	int py = inputStateCb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_Y);
-	int fx = (px + 0x7FFF) * CORE_W / 0xFFFF, fy = (py + 0x7FFF) * FRAME_H / 0xFFFF - CORE_HALF;
+	int fx = (px + 0x7FFF) * coreW / 0xFFFF - (coreW - CORE_W) / 2, fy = (py + 0x7FFF) * FRAME_H / 0xFFFF - CORE_HALF;
 	down = down && fy >= 0;
 	if (pokeHi) poke_touch(fx, fy, down);
 	else if (down && !wasDown) {

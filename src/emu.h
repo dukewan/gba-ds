@@ -81,6 +81,8 @@ typedef struct Emu {
 	int gbKind; /* a Game Boy game: 0 made for the plain Game Boy, 1 for either (dual-mode), 2 for the Game Boy Color alone */
 	int platform;
 	int picX, picY, picW, picH;
+	uint32_t* wideFb; /* (游典) played wide (src/wide): the core's own picture, GBA_W + 2 * wideExtra a row; fbRaw has its middle, so all else sees a GBA's */
+	int wideExtra;    /* columns more on each side; 0: not wide */
 	char gameCode[5];
 	uint32_t romCrc; /* the ROM's CRC32, as loaded, patched if it was (profile_dump) */
 	int patch; /* PatchResult (patch.h): a patch file beside the ROM, and whether it was applied (GEN-9) */
@@ -156,6 +158,10 @@ static inline bool emu_bright(uint32_t c) {
 
 
 /* savePath may be NULL (no battery save attached). */
+/* (游典) GBA widescreen for the next game opened with sound (the one played): the most columns a side, 0 none */
+extern int emu_wide_most;
+/* whether that game can be played wide, on or not */
+extern bool emu_wide_can;
 bool emu_open(Emu* e, const char* romPath, const char* savePath, bool audio);
 void emu_set_cpu_speed(Emu* e, int percent); /* a profile's cpuSpeed (cpu-speed.patch) */
 bool emu_cpu_speed_supported(void);           /* false where the core can't (no cpu-speed.patch; the 3DS's armGBA) */
