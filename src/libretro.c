@@ -951,7 +951,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 	profile_set_rom(NULL, 0);
 	const char* wideTo = core_option("youdian_gba_wide");
 	/* (not with the game on the lower half: the player shows only the middle of that one) */
-	emu_wide_most = cfg.swap || !wideTo || !strcmp(wideTo, "OFF") ? 0 : !strcmp(wideTo, "16:10") ? 8 : !strcmp(wideTo, "17:10") ? 16 : WIDE_MOST;
+	emu_wide_most = cfg.swap || !wideTo || !strcmp(wideTo, "OFF") ? 0 : !strcmp(wideTo, "16:10") ? 8 : !strcmp(wideTo, "15:9") ? 13 : !strcmp(wideTo, "17:10") ? 16 : WIDE_MOST;
 	if (!(romPath = strdup(game->path)) || !emu_open(&emu, romPath, NULL, true)) {
 		core_log(RETRO_LOG_ERROR, "GBA DS: can't open %s\n", game->path);
 		free(romPath), romPath = NULL;

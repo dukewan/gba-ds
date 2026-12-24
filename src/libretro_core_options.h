@@ -36,7 +36,7 @@ static struct retro_core_option_v2_definition core_option_defs[] = {
 	/* (游典) as in 游典's mGBA (its youdian/wide.c, src/wide here) */
 	{ "youdian_gba_wide", "Widescreen (Restart)", NULL,
 	  "Shows more of the game at its sides, up to the shape chosen, in the games that can. The second screen stays as it is.", NULL, NULL,
-	  { { "OFF", "disabled" }, { "16:9", NULL }, { "17:10", NULL }, { "16:10", NULL }, { NULL, NULL } }, "OFF" },
+	  { { "OFF", "disabled" }, { "16:9", NULL }, { "17:10", NULL }, { "15:9", NULL }, { "16:10", NULL }, { NULL, NULL } }, "OFF" },
 	{ NULL, NULL, NULL, NULL, NULL, NULL, { { NULL, NULL } }, NULL },
 };
 
