@@ -1800,6 +1800,29 @@ static const struct GBAVideoRenderer* placeRenderer;
 static uint8_t placeHow[128];
 static uint16_t placeAB[128][2];
 
+/* The sprites the renderer would draw, minus the hidden ones, into [out]; how many. */
+static int filtered_sprites(HideSlot* s, struct GBAVideoSoftwareRenderer* sw, struct GBAObj* table, struct GBAVideoRendererSprite* out, int xOrigin) {
+	int n = GBAVideoRendererCleanOAMWide(table, out, sw->objOffsetY, xOrigin) /* (游典: a wide frame's sides too) */;
+	int kept = 0;
+	if (s->grouped && !s->keepOnly) {
+		hide_grouped(s, out, n);
+		for (int i = 0; i < n; ++i) {
+			if (!groupHide[i]) out[kept++] = out[i];
+		}
+	} else {
+		for (int i = 0; i < n; ++i) {
+			if (!hidden(s, &out[i].obj)) out[kept++] = out[i];
+		}
+	}
+	/* emu_hud_retile: this renderer's copy of the sprite list only (OAM itself is the game's) */
+	for (int i = 0; i < kept && s->nRetile; ++i) {
+		for (int k = 0; k < s->nRetile; ++k) {
+			if (out[i].index == s->retileIdx[k]) out[i].obj.c = (out[i].obj.c & ~0x3FF) | s->retileTile[k];
+		}
+	}
+	return kept;
+}
+
 /* Runs before the software renderer's own scanline code: when the sprite table
  * has changed, build the renderer's sprite list the way it would, minus the
  * hidden sprites, and mark it clean so the renderer uses ours. */
@@ -1818,25 +1841,10 @@ static void filtered_draw_scanline(struct GBAVideoRenderer* renderer, int y) {
 			}
 			table = placed;
 		}
-		int n = GBAVideoRendererCleanOAMWide(table, sw->sprites, sw->objOffsetY, sw->xOrigin) /* (游典: a wide frame's sides too) */;
-		int kept = 0;
-		if (s->grouped && !s->keepOnly) {
-			hide_grouped(s, sw->sprites, n);
-			for (int i = 0; i < n; ++i) {
-				if (!groupHide[i]) sw->sprites[kept++] = sw->sprites[i];
-			}
-		} else {
-			for (int i = 0; i < n; ++i) {
-				if (!hidden(s, &sw->sprites[i].obj)) sw->sprites[kept++] = sw->sprites[i];
-			}
-		}
-		/* emu_hud_retile: this renderer's copy of the sprite list only (OAM itself is the game's) */
-		for (int i = 0; i < kept && s->nRetile; ++i) {
-			for (int k = 0; k < s->nRetile; ++k) {
-				if (sw->sprites[i].index == s->retileIdx[k]) sw->sprites[i].obj.c = (sw->sprites[i].obj.c & ~0x3FF) | s->retileTile[k];
-			}
-		}
-		sw->oamMax = kept;
+		sw->oamMax = filtered_sprites(s, sw, table, sw->sprites, sw->xOrigin);
+		/* (游典) a wide frame's middle is drawn the plain way, with a list of its own: the same ones hidden */
+		if (sw->xOrigin && sw->plainMiddle) sw->plainOamMax = filtered_sprites(s, sw, table, sw->plainSprites, 0);
+		sw->plainOamDirty = !(sw->xOrigin && sw->plainMiddle);
 		sw->oamDirty = false;
 	}
 	const int origin = sw->xOrigin;

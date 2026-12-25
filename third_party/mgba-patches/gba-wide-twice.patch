@@ -1,0 +1,318 @@
+diff --git a/include/mgba/internal/gba/renderers/video-software.h b/include/mgba/internal/gba/renderers/video-software.h
+index 673799766..989fdab50 100644
+--- a/include/mgba/internal/gba/renderers/video-software.h
++++ b/include/mgba/internal/gba/renderers/video-software.h
+@@ -114,6 +114,17 @@ struct GBAVideoSoftwareRenderer {
+ 	int wideBandLatchFrames;
+ 	uint16_t wideMenu;       // this frame's (0: none)
+ 	uint16_t wideBand;
++	// 游典: a wide frame's lines are drawn twice, the plain way first: its 240 pixels are the middle, so
++	// nothing of the wide drawing can change what the game shows; only the sides are the second one's.
++	uint8_t midFrame;        // BGs whose map or tiles were switched part way down the last frame (one map won't do for it); bits 4-7: scrolled sideways there
++	bool plainMiddle;        // asked for (youdian/wide.c; not with a ROM patch, which draws for the wide picture)
++	bool plainPass;          // the plain one is being drawn
++	bool plainOamDirty;
++	int plainOamMax;
++	struct GBAVideoRendererSprite plainSprites[128];
++	uint32_t plainRow[GBA_VIDEO_HORIZONTAL_PIXELS];
++	uint8_t wideWrong[GBA_VIDEO_VERTICAL_PIXELS]; // pixels of the middle the two drew differently, by line
++
+ 	int32_t spriteCyclesRemaining;
+ 
+ 	// BLDCNT
+diff --git a/src/gba/renderers/video-software.c b/src/gba/renderers/video-software.c
+index e40b169b7..4ec477247 100644
+--- a/src/gba/renderers/video-software.c
++++ b/src/gba/renderers/video-software.c
+@@ -200,6 +200,14 @@ static void GBAVideoSoftwareRendererSaveState(struct GBAVideoRenderer* renderer,
+ 	// TODO
+ }
+ 
++// 游典: whether a BG is scrolled sideways part way down the frame (clouds, water)
++static void _midScroll(struct GBAVideoSoftwareRenderer* softwareRenderer, int n, uint16_t value) {
++	const int by = ((value - softwareRenderer->bg[n].x + 256) & 0x1FF) - 256;
++	if (softwareRenderer->nextY && (by > 7 || by < -7)) {
++		softwareRenderer->midFrame |= 0x10 << n;
++	}
++}
++
+ static uint16_t GBAVideoSoftwareRendererWriteVideoRegister(struct GBAVideoRenderer* renderer, uint32_t address, uint16_t value) {
+ 	struct GBAVideoSoftwareRenderer* softwareRenderer = (struct GBAVideoSoftwareRenderer*) renderer;
+ 	if (renderer->cache) {
+@@ -234,6 +242,7 @@ static uint16_t GBAVideoSoftwareRendererWriteVideoRegister(struct GBAVideoRender
+ 	case GBA_REG_BG0HOFS:
+ 		softwareRenderer->bg[0].fullX = value;
+ 		value &= 0x01FF;
++		_midScroll(softwareRenderer, 0, value);
+ 		softwareRenderer->bg[0].x = value;
+ 		break;
+ 	case GBA_REG_BG0VOFS:
+@@ -244,6 +253,7 @@ static uint16_t GBAVideoSoftwareRendererWriteVideoRegister(struct GBAVideoRender
+ 	case GBA_REG_BG1HOFS:
+ 		softwareRenderer->bg[1].fullX = value;
+ 		value &= 0x01FF;
++		_midScroll(softwareRenderer, 1, value);
+ 		softwareRenderer->bg[1].x = value;
+ 		break;
+ 	case GBA_REG_BG1VOFS:
+@@ -254,6 +264,7 @@ static uint16_t GBAVideoSoftwareRendererWriteVideoRegister(struct GBAVideoRender
+ 	case GBA_REG_BG2HOFS:
+ 		softwareRenderer->bg[2].fullX = value;
+ 		value &= 0x01FF;
++		_midScroll(softwareRenderer, 2, value);
+ 		softwareRenderer->bg[2].x = value;
+ 		break;
+ 	case GBA_REG_BG2VOFS:
+@@ -264,6 +275,7 @@ static uint16_t GBAVideoSoftwareRendererWriteVideoRegister(struct GBAVideoRender
+ 	case GBA_REG_BG3HOFS:
+ 		softwareRenderer->bg[3].fullX = value;
+ 		value &= 0x01FF;
++		_midScroll(softwareRenderer, 3, value);
+ 		softwareRenderer->bg[3].x = value;
+ 		break;
+ 	case GBA_REG_BG3VOFS:
+@@ -615,7 +627,7 @@ static bool _wideClip(struct GBAVideoSoftwareRenderer* softwareRenderer, int lay
+ }
+ 
+ static void _wideUnclip(struct GBAVideoSoftwareRenderer* softwareRenderer) {
+-	if (GBAVideoWideStill) {
++	if (GBAVideoWideStill && !softwareRenderer->plainPass) {
+ 		softwareRenderer->bg[3].wideMap = softwareRenderer->d.wideMaps[2];
+ 	}
+ 	if (softwareRenderer->wideClipped) {
+@@ -776,6 +788,102 @@ static void GBAVideoSoftwareRendererPrepareWindow(struct GBAVideoSoftwareRendere
+ 	}
+ }
+ 
++static void _drawLayers(struct GBAVideoSoftwareRenderer* softwareRenderer, int y) {
++	GBAVideoSoftwareRendererPreprocessBuffer(softwareRenderer);
++	softwareRenderer->spriteCyclesRemaining = GBARegisterDISPCNTIsHblankIntervalFree(softwareRenderer->dispcnt) ? OBJ_HBLANK_FREE_LENGTH : OBJ_LENGTH;
++	int spriteLayers = GBAVideoSoftwareRendererPreprocessSpriteLayer(softwareRenderer, y);
++
++	int w;
++	unsigned priority;
++	softwareRenderer->end = 0;
++	for (w = 0; w < softwareRenderer->nWindows; ++w) {
++		softwareRenderer->start = softwareRenderer->end;
++		softwareRenderer->end = softwareRenderer->windows[w].endX;
++		softwareRenderer->currentWindow = softwareRenderer->windows[w].control;
++		GBAVideoSoftwareRendererPrepareWindow(softwareRenderer);
++		for (priority = 0; priority < 4; ++priority) {
++			if (spriteLayers & (1 << priority)) {
++				GBAVideoSoftwareRendererPostprocessSprite(softwareRenderer, priority);
++			}
++			if (TEST_LAYER_ENABLED(0) && GBARegisterDISPCNTGetMode(softwareRenderer->dispcnt) < 2) {
++				if (_wideMenuLine(softwareRenderer, y)) {
++					_wideDrawMenuBg0(softwareRenderer, y);
++				} else if (_wideClip(softwareRenderer, 0, y)) {
++					GBAVideoSoftwareRendererDrawBackgroundMode0(softwareRenderer, &softwareRenderer->bg[0], y);
++				}
++			}
++			_wideUnclip(softwareRenderer);
++			if (TEST_LAYER_ENABLED(1) && GBARegisterDISPCNTGetMode(softwareRenderer->dispcnt) < 2 && _wideClip(softwareRenderer, 1, y)) {
++				GBAVideoSoftwareRendererDrawBackgroundMode0(softwareRenderer, &softwareRenderer->bg[1], y);
++			}
++			_wideUnclip(softwareRenderer);
++			if (TEST_LAYER_ENABLED(2) && _wideClip(softwareRenderer, 2, y)) {
++				switch (GBARegisterDISPCNTGetMode(softwareRenderer->dispcnt)) {
++				case 0:
++					GBAVideoSoftwareRendererDrawBackgroundMode0(softwareRenderer, &softwareRenderer->bg[2], y);
++					break;
++				case 1:
++				case 2:
++					GBAVideoSoftwareRendererDrawBackgroundMode2(softwareRenderer, &softwareRenderer->bg[2], y);
++					break;
++				case 3:
++					GBAVideoSoftwareRendererDrawBackgroundMode3(softwareRenderer, &softwareRenderer->bg[2], y);
++					break;
++				case 4:
++					GBAVideoSoftwareRendererDrawBackgroundMode4(softwareRenderer, &softwareRenderer->bg[2], y);
++					break;
++				case 5:
++					GBAVideoSoftwareRendererDrawBackgroundMode5(softwareRenderer, &softwareRenderer->bg[2], y);
++					break;
++				}
++			}
++			_wideUnclip(softwareRenderer);
++			if (TEST_LAYER_ENABLED(3) && _wideClip(softwareRenderer, 3, y)) {
++				switch (GBARegisterDISPCNTGetMode(softwareRenderer->dispcnt)) {
++				case 0:
++					GBAVideoSoftwareRendererDrawBackgroundMode0(softwareRenderer, &softwareRenderer->bg[3], y);
++					break;
++				case 2:
++					GBAVideoSoftwareRendererDrawBackgroundMode2(softwareRenderer, &softwareRenderer->bg[3], y);
++					break;
++				}
++			}
++			_wideUnclip(softwareRenderer);
++		}
++	}
++
++	GBAVideoSoftwareRendererPostprocessBuffer(softwareRenderer);
++}
++
++// 游典: line y as if nothing were wide, into plainRow
++static void _drawPlain(struct GBAVideoSoftwareRenderer* softwareRenderer, int y) {
++	const int xOrigin = softwareRenderer->xOrigin, width = softwareRenderer->width;
++	const uint16_t mask = softwareRenderer->wideMask, menu = softwareRenderer->wideMenu, band = softwareRenderer->wideBand;
++	const uint16_t* maps[4];
++	int n;
++	for (n = 0; n < 4; ++n) {
++		maps[n] = softwareRenderer->bg[n].wideMap;
++		softwareRenderer->bg[n].wideMap = NULL;
++		softwareRenderer->bg[n].yCache = -1;
++	}
++	softwareRenderer->xOrigin = 0;
++	softwareRenderer->width = GBA_VIDEO_HORIZONTAL_PIXELS;
++	softwareRenderer->wideMask = softwareRenderer->wideMenu = softwareRenderer->wideBand = 0;
++	softwareRenderer->plainPass = true;
++	_drawLayers(softwareRenderer, y);
++	softwareRenderer->plainPass = false;
++	memcpy(softwareRenderer->plainRow, softwareRenderer->row, sizeof(softwareRenderer->plainRow));
++	softwareRenderer->xOrigin = xOrigin;
++	softwareRenderer->width = width;
++	softwareRenderer->wideMask = mask;
++	softwareRenderer->wideMenu = menu;
++	softwareRenderer->wideBand = band;
++	for (n = 0; n < 4; ++n) {
++		softwareRenderer->bg[n].wideMap = maps[n];
++		softwareRenderer->bg[n].yCache = -1;
++	}
++}
++
+ static void GBAVideoSoftwareRendererDrawScanline(struct GBAVideoRenderer* renderer, int y) {
+ 	struct GBAVideoSoftwareRenderer* softwareRenderer = (struct GBAVideoSoftwareRenderer*) renderer;
+ 
+@@ -931,77 +1039,29 @@ static void GBAVideoSoftwareRendererDrawScanline(struct GBAVideoRenderer* render
+ 	}
+ 	if (GBARegisterDISPCNTIsForcedBlank(softwareRenderer->dispcnt)) {
+ 		int x;
++		softwareRenderer->wideWrong[y] = 0;
+ 		for (x = 0; x < softwareRenderer->width; ++x) {
+ 			row[x] = M_COLOR_WHITE;
+ 		}
+ 		return;
+ 	}
+ 
+-	GBAVideoSoftwareRendererPreprocessBuffer(softwareRenderer);
+-	softwareRenderer->spriteCyclesRemaining = GBARegisterDISPCNTIsHblankIntervalFree(softwareRenderer->dispcnt) ? OBJ_HBLANK_FREE_LENGTH : OBJ_LENGTH;
+-	int spriteLayers = GBAVideoSoftwareRendererPreprocessSpriteLayer(softwareRenderer, y);
+-
+-	int w;
+-	unsigned priority;
+-	softwareRenderer->end = 0;
+-	for (w = 0; w < softwareRenderer->nWindows; ++w) {
+-		softwareRenderer->start = softwareRenderer->end;
+-		softwareRenderer->end = softwareRenderer->windows[w].endX;
+-		softwareRenderer->currentWindow = softwareRenderer->windows[w].control;
+-		GBAVideoSoftwareRendererPrepareWindow(softwareRenderer);
+-		for (priority = 0; priority < 4; ++priority) {
+-			if (spriteLayers & (1 << priority)) {
+-				GBAVideoSoftwareRendererPostprocessSprite(softwareRenderer, priority);
+-			}
+-			if (TEST_LAYER_ENABLED(0) && GBARegisterDISPCNTGetMode(softwareRenderer->dispcnt) < 2) {
+-				if (_wideMenuLine(softwareRenderer, y)) {
+-					_wideDrawMenuBg0(softwareRenderer, y);
+-				} else if (_wideClip(softwareRenderer, 0, y)) {
+-					GBAVideoSoftwareRendererDrawBackgroundMode0(softwareRenderer, &softwareRenderer->bg[0], y);
+-				}
+-			}
+-			_wideUnclip(softwareRenderer);
+-			if (TEST_LAYER_ENABLED(1) && GBARegisterDISPCNTGetMode(softwareRenderer->dispcnt) < 2 && _wideClip(softwareRenderer, 1, y)) {
+-				GBAVideoSoftwareRendererDrawBackgroundMode0(softwareRenderer, &softwareRenderer->bg[1], y);
+-			}
+-			_wideUnclip(softwareRenderer);
+-			if (TEST_LAYER_ENABLED(2) && _wideClip(softwareRenderer, 2, y)) {
+-				switch (GBARegisterDISPCNTGetMode(softwareRenderer->dispcnt)) {
+-				case 0:
+-					GBAVideoSoftwareRendererDrawBackgroundMode0(softwareRenderer, &softwareRenderer->bg[2], y);
+-					break;
+-				case 1:
+-				case 2:
+-					GBAVideoSoftwareRendererDrawBackgroundMode2(softwareRenderer, &softwareRenderer->bg[2], y);
+-					break;
+-				case 3:
+-					GBAVideoSoftwareRendererDrawBackgroundMode3(softwareRenderer, &softwareRenderer->bg[2], y);
+-					break;
+-				case 4:
+-					GBAVideoSoftwareRendererDrawBackgroundMode4(softwareRenderer, &softwareRenderer->bg[2], y);
+-					break;
+-				case 5:
+-					GBAVideoSoftwareRendererDrawBackgroundMode5(softwareRenderer, &softwareRenderer->bg[2], y);
+-					break;
+-				}
+-			}
+-			_wideUnclip(softwareRenderer);
+-			if (TEST_LAYER_ENABLED(3) && _wideClip(softwareRenderer, 3, y)) {
+-				switch (GBARegisterDISPCNTGetMode(softwareRenderer->dispcnt)) {
+-				case 0:
+-					GBAVideoSoftwareRendererDrawBackgroundMode0(softwareRenderer, &softwareRenderer->bg[3], y);
+-					break;
+-				case 2:
+-					GBAVideoSoftwareRendererDrawBackgroundMode2(softwareRenderer, &softwareRenderer->bg[3], y);
+-					break;
+-				}
+-			}
+-			_wideUnclip(softwareRenderer);
++	const bool twice = softwareRenderer->plainMiddle && softwareRenderer->xOrigin > 0;
++	if (twice) {
++		_drawPlain(softwareRenderer, y);
++	}
++	_drawLayers(softwareRenderer, y);
++	softwareRenderer->wideWrong[y] = 0;
++	if (twice) {
++		uint32_t* middle = &softwareRenderer->row[softwareRenderer->xOrigin];
++		int x, wrong = 0;
++		for (x = 0; x < GBA_VIDEO_HORIZONTAL_PIXELS; ++x) {
++			wrong += ((middle[x] ^ softwareRenderer->plainRow[x]) & 0xFFFFFF) != 0;
++			middle[x] = softwareRenderer->plainRow[x];
+ 		}
++		softwareRenderer->wideWrong[y] = wrong;
+ 	}
+ 
+-	GBAVideoSoftwareRendererPostprocessBuffer(softwareRenderer);
+-
+ 	if (GBARegisterDISPCNTGetMode(softwareRenderer->dispcnt) != 0) {
+ 		if (softwareRenderer->bg[2].enabled == ENABLED_MAX) {
+ 			softwareRenderer->bg[2].sx += softwareRenderer->bg[2].dmx;
+@@ -1158,7 +1218,10 @@ static void GBAVideoSoftwareRendererUpdateDISPCNT(struct GBAVideoSoftwareRendere
+ }
+ 
+ static void GBAVideoSoftwareRendererWriteBGCNT(struct GBAVideoSoftwareRenderer* renderer, struct GBAVideoSoftwareBackground* bg, uint16_t value) {
+-	UNUSED(renderer);
++	if (renderer->nextY && (bg->charBase != GBARegisterBGCNTGetCharBase(value) << 14 ||
++	    bg->screenBase != GBARegisterBGCNTGetScreenBase(value) << 11 || bg->size != GBARegisterBGCNTGetSize(value))) {
++		renderer->midFrame |= 1 << (bg - renderer->bg);
++	}
+ 	bg->priority = GBARegisterBGCNTGetPriority(value);
+ 	bg->charBase = GBARegisterBGCNTGetCharBase(value) << 14;
+ 	bg->mosaic = GBARegisterBGCNTGetMosaic(value);
+@@ -1360,16 +1423,24 @@ int GBAVideoSoftwareRendererPreprocessSpriteLayer(struct GBAVideoSoftwareRendere
+ 	int w;
+ 	int spriteLayers = 0;
+ 	if (GBARegisterDISPCNTIsObjEnable(renderer->dispcnt) && !renderer->d.disableOBJ) {
+-		if (renderer->oamDirty) {
+-			renderer->oamMax = GBAVideoRendererCleanOAMWide(renderer->d.oam->obj, renderer->sprites, renderer->objOffsetY, renderer->xOrigin);
++		struct GBAVideoRendererSprite* sprites = renderer->plainPass ? renderer->plainSprites : renderer->sprites;
++		if (renderer->plainPass) {
++			if (renderer->oamDirty || renderer->plainOamDirty) {
++				renderer->plainOamMax = GBAVideoRendererCleanOAMWide(renderer->d.oam->obj, sprites, renderer->objOffsetY, 0);
++				renderer->plainOamDirty = false;
++			}
++		} else if (renderer->oamDirty) {
++			renderer->oamMax = GBAVideoRendererCleanOAMWide(renderer->d.oam->obj, sprites, renderer->objOffsetY, renderer->xOrigin);
+ 			renderer->oamDirty = false;
++			renderer->plainOamDirty = !renderer->plainMiddle || !renderer->xOrigin;
+ 		}
++		const int oamMax = renderer->plainPass ? renderer->plainOamMax : renderer->oamMax;
+ 		int mosaicV = GBAMosaicControlGetObjV(renderer->mosaic) + 1;
+ 		int mosaicY = y - (y % mosaicV);
+ 		int lastIndex = 0;
+ 		int i;
+-		for (i = 0; i < renderer->oamMax; ++i) {
+-			struct GBAVideoRendererSprite* sprite = &renderer->sprites[i];
++		for (i = 0; i < oamMax; ++i) {
++			struct GBAVideoRendererSprite* sprite = &sprites[i];
+ 			int localY = y;
+ 			renderer->end = 0;
+ 			renderer->spriteCyclesRemaining -= 2 * (sprite->index - lastIndex);
