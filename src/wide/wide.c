@@ -10,6 +10,7 @@
  *    margin against what is there once the camera arrives. */
 #include "wide.h"
 #include "patches.h"
+#include "scenes.h"
 
 #include <mgba/internal/gba/gba.h>
 #include <mgba/internal/gba/renderers/common.h>
@@ -117,8 +118,16 @@ static struct Rows {
 
 #define SLICE 0x40000
 
+#ifdef YDWIDE_DEBUG /* (the tests': why a frame isn't wide) */
+char ydWideWhy[256];
+#define WHY(...) snprintf(ydWideWhy + strlen(ydWideWhy), sizeof(ydWideWhy) - strlen(ydWideWhy), __VA_ARGS__)
+#else
+#define WHY(...)
+#endif
+
 static uint16_t exeTile(const struct GBA* gba, int n, int x, int y);
 static bool exeRoom(int n);
+static bool exeInside(int n, int x, int y);
 
 /* how many entries on the screen are the map's; 0 once it can't be [need] */
 static int rowsSame(const struct GBAVideoSoftwareRenderer* renderer, int n, int need) {
@@ -126,10 +135,24 @@ static int rowsSame(const struct GBAVideoSoftwareRenderer* renderer, int n, int 
 	const int left = (int16_t) bg->fullX >> 3, top = (int16_t) bg->fullY >> 3;
 	const uint16_t* vram = &renderer->d.vram[bg->screenBase >> 1];
 	int same = 0, x, y;
+	if (exeRoom(n)) {
+		/* only what is in the room says anything: at its corner most of the screen is past its edges, where VRAM has what
+		 * was there before */
+		int inside = 0;
+		for (y = top; y < top + 20; ++y) {
+			for (x = left + 1; x < left + 30; ++x) {
+				if (exeInside(n, x, y)) {
+					++inside;
+					same += exeTile(board, n, x, y) == vram[(y & 31) * 32 + (x & 31)];
+				}
+			}
+		}
+		return inside >= 60 ? same * 580 / inside : 0;
+	}
 	for (y = top; y < top + 20; ++y) {
 		for (x = left + 1; x < left + 30; ++x) {
 			const uint32_t i = rows[n].at + y * rows[n].stride + x;
-			const uint16_t entry = exeRoom(n) ? exeTile(board, n, x, y) : i < rows[n].size ? rows[n].map[i] : 0;
+			const uint16_t entry = i < rows[n].size ? rows[n].map[i] : 0;
 			same += entry == vram[(y & 31) * 32 + (x & 31)];
 		}
 		if (same + (top + 19 - y) * 29 < need) {
@@ -295,11 +318,22 @@ static uint32_t rowsStart(const struct GBA* gba, int n, uint32_t corner) {
 
 static void rowsLook(const struct GBA* gba, const struct GBAVideoSoftwareRenderer* renderer, int n) {
 	const int left = (int16_t) renderer->bg[n].fullX >> 3;
+	const int fromBefore = rows[n].from, strideBefore = rows[n].stride;
+	const uint32_t startBefore = rows[n].start;
 	rowsFollow(gba, renderer, n);
 	rows[n].from = 0;
 	if (rows[n].stride && rows[n].start != ~0U) {
 		const int in = (int) (rows[n].at + ((int16_t) renderer->bg[n].fullY >> 3) * rows[n].stride + left - rows[n].start) % rows[n].stride;
-		rows[n].from = left - (in < 0 ? in + rows[n].stride : in);
+		const int stride = rows[n].stride, from = left - (in < 0 ? in + stride : in);
+		/* (the screen's left column is in this row of the map, or before it: past the room's left edge, it is the end of the
+		 * row above. The room stays where it was; one just found is where more of it is on the screen) */
+		if (startBefore == rows[n].start && strideBefore == stride && !((from - fromBefore) % stride) && fromBefore < left + 30 && fromBefore + stride > left) {
+			rows[n].from = fromBefore;
+		} else {
+			const int here = from + stride - left < 30 ? from + stride - left : 30;
+			const int next = left + 30 - from - stride < stride ? left + 30 - from - stride : stride;
+			rows[n].from = next > here ? from + stride : from;
+		}
 	}
 }
 
@@ -327,13 +361,32 @@ static bool exeRoom(int n) {
 	return game->start == EXE && rows[n].start != ~0U && rows[n].stride;
 }
 
+/* The later ones' tiles come after two words, the room's width and height in the first: taken for tiles, each row began
+ * with the end of the one above. */
+static void exeSkip(int n) {
+	if (exeRoom(n) && rows[n].start + 2 < rows[n].size && (rows[n].map[rows[n].start] & 0xFF) == rows[n].stride && rows[n].map[rows[n].start + 1] < 4) {
+		rows[n].start += 2;
+		rows[n].from += 2;
+	}
+}
+
 static void exeLook(const struct GBA* gba, const struct GBAVideoSoftwareRenderer* renderer, int n) {
+	static bool headed;
+	if (n == 1 && headed && exeRoom(1) && (rows[1].map[rows[1].start - 2] & 0xFF) != rows[1].stride) {
+		rows[1].stride = rows[2].stride = 0; /* another room where that one was */
+		rows[1].start = rows[2].start = ~0U;
+	}
 	const uint32_t before = rows[1].at;
 	const int stride = rows[1].stride;
 	rowsLook(gba, renderer, n);
+	exeSkip(n);
 	if (n == 1) {
 		if (!rows[1].stride || rows[1].stride != stride || rows[1].at != before) { /* another room */
 			exeHeight = 0;
+		}
+		headed = exeRoom(1) && rows[1].start >= 2 && (rows[1].map[rows[1].start - 2] & 0xFF) == rows[1].stride && rows[1].map[rows[1].start - 1] < 4;
+		if (!exeHeight && headed) {
+			exeHeight = rows[1].map[rows[1].start - 2] >> 8; /* (exeSkip's two words) */
 		}
 		return;
 	}
@@ -357,10 +410,22 @@ static void exeLook(const struct GBA* gba, const struct GBAVideoSoftwareRenderer
 	rows[n].stride = 0;
 }
 
+static bool exeInside(int n, int x, int y) {
+	const int c = x - rows[n].from;
+	if (c < 0 || c >= rows[n].stride) {
+		return false;
+	}
+	if (exeHeight) {
+		const int row = (int) (rows[n].at + y * rows[n].stride + rows[n].from - rows[n].start) / rows[n].stride - (n - 1) * exeHeight;
+		return row >= 0 && row < exeHeight;
+	}
+	return true;
+}
+
 static uint16_t exeTile(const struct GBA* gba, int n, int x, int y) {
 	if (exeHeight && rows[n].stride && rows[n].start != ~0U) {
 		const int row = (int) (rows[n].at + y * rows[n].stride + rows[n].from - rows[n].start) / rows[n].stride - (n - 1) * exeHeight;
-		if (row < 0 || row >= exeHeight) {
+		if (row < 0 || row >= exeHeight || x < rows[n].from || x >= rows[n].from + rows[n].stride) {
 			return 0;
 		}
 	}
@@ -483,6 +548,12 @@ static void sonicLook(const struct GBA* gba, const struct GBAVideoSoftwareRender
 			sonicMarks(renderer, b, &marks[b]);
 			used[b] = marks[b].count >= 12;
 		}
+	}
+	if (actOf[1] >= 0 && actAt >= 0 && !used[1] && !used[2]) {
+		/* high in the sky, next to nothing to tell the act by: the same act, where the camera is (maps() compares it) */
+		actX = ram[actAt] >> 3;
+		actY = ram[actAt + 1] >> 3;
+		return;
 	}
 	/* where it was, or a few tiles on */
 	if (actOf[1] >= 0 && (used[1] || used[2])) {
@@ -936,6 +1007,303 @@ bool ydWideCopy(struct mCore* core) {
 	return find(core, &patch, &layers) && patch && apply(core, patch, &shifted);
 }
 
+/* The games whose sides are in VRAM: 512-pixel maps. Past a level's end such a map goes round to its other end, and beside a
+ * menu it has whatever else was put there: at an end the level's own edge is carried on (mirrored), a menu isn't wide.
+ * Where the camera is comes from the scroll, followed from where it was as the scene began. */
+static struct Camera {
+	bool on, passedRight;
+	uint16_t cnt;
+	int raw, at, moved, began, least, still; /* (least: the furthest left it has been; still: frames without a move) */
+} camera[4];
+
+/* the column where the levels of a game begin: most at 0 */
+static int origin(void) {
+	static const struct { char code[4]; uint16_t at; } FROM[] = { { "BM3", 264 }, { "BMQ", 264 }, { "AMT", 32 }, { "BMX", 32 }, { "A7K", 8 }, { "BC6", 8 }, { "B9B", 8 }, { "B9C", 8 }, { "BJC", 8 } };
+	size_t i;
+	for (i = 0; i < sizeof(FROM) / sizeof(*FROM); ++i) {
+		if (!memcmp(game->code, FROM[i].code, 3)) {
+			return FROM[i].at;
+		}
+	}
+	return 0;
+}
+
+static uint16_t vramEntry(const struct GBAVideoSoftwareRenderer* renderer, int n, int x, int y) {
+	const struct GBAVideoSoftwareBackground* bg = &renderer->bg[n];
+	const int below = (bg->size & 2) && (y & 32) ? (bg->size & 1 ? 0x800 : 0x400) : 0;
+	x &= bg->size & 1 ? 63 : 31;
+	return renderer->d.vram[((bg->screenBase >> 1) + below + ((x & 32) << 5) + (y & 31) * 32 + (x & 31)) & 0x7FFF];
+}
+
+/* A menu's page, 240 pixels wide: the two columns past its right edge are one thing from top to bottom on every such
+ * layer, its own last ones aren't. */
+static bool pageLike(const struct GBAVideoSoftwareRenderer* renderer) {
+	static bool before;
+	bool some = false;
+	int n, x, y;
+	for (n = 0; n < 4; ++n) {
+		const struct GBAVideoSoftwareBackground* bg = &renderer->bg[n];
+		if (!(renderer->dispcnt & (0x100 << n)) || (game->never & (1 << n)) || !(bg->size & 1)) {
+			continue;
+		}
+		if ((bg->x & 511) > 1) {
+			return before = false;
+		}
+		const int top = bg->y >> 3;
+		bool plain = true, inside = true;
+		for (y = 1; y < 20; ++y) {
+			for (x = 30; x < 32; ++x) {
+				plain = plain && vramEntry(renderer, n, x, top + y) == vramEntry(renderer, n, 30, top);
+			}
+			for (x = 27; x < 30; ++x) {
+				inside = inside && vramEntry(renderer, n, x, top + y) == vramEntry(renderer, n, 27, top);
+			}
+		}
+		if (!plain) {
+			return before = false;
+		}
+		some = some || !inside;
+	}
+	/* (nothing on it yet, or no more: as it was) */
+	return before = some || before;
+}
+
+static bool emptyTile(const struct GBAVideoSoftwareRenderer* renderer, int n, uint16_t entry) {
+	const struct GBAVideoSoftwareBackground* bg = &renderer->bg[n];
+	const uint32_t size = bg->multipalette ? 64 : 32;
+	const uint32_t at = (bg->charBase + (entry & 0x3FF) * size) & 0xFFFF;
+	uint32_t i;
+	for (i = 0; i < size; i += 2) {
+		if (renderer->d.vram[((at + i) >> 1) & 0x7FFF]) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/* Hearts, a score, words: a layer that stands at 0 and is mostly empty, its lower corner too (a level has its ground
+ * there). It ends with its screen: where an empty tile of it is (y * 32 + x), or -1 for a layer that isn't one. */
+static int wordsOnly(const struct GBAVideoSoftwareRenderer* renderer, int n) {
+	const struct GBAVideoSoftwareBackground* bg = &renderer->bg[n];
+	const int top = bg->y >> 3;
+	int x, y, empty = 0, one = -1, first = 0;
+	if (bg->x & 511) {
+		return -1;
+	}
+	for (y = 0; y < 20; ++y) {
+		for (x = 0; x < 30; ++x) {
+			const bool none = emptyTile(renderer, n, vramEntry(renderer, n, x, top + y));
+			if (!none && y >= 17 && x < 2 && (bg->size & 1)) {
+				return -1;
+			}
+			first += !none && !x;
+			if (none) {
+				++empty;
+				one = ((top + y) & 63) * 32 + x;
+			}
+		}
+	}
+	/* (something that goes on down its first column is a wall) */
+	return empty > 360 && first < 6 ? one : -1;
+}
+
+/* Some draw their level only a column or two past the screen: the next is what was there before. The last one drawn, from
+ * the screen's first; 0 for all that need nothing of it. */
+static int drawnTo(void) {
+	static const struct { char code[4]; uint8_t to; } LATE[] = { { "AVY", 31 }, { "BC6", 31 }, { "AMA", 32 } };
+	size_t i;
+	for (i = 0; i < sizeof(LATE) / sizeof(*LATE); ++i) {
+		if (!memcmp(game->code, LATE[i].code, 3)) {
+			return LATE[i].to;
+		}
+	}
+	return 0;
+}
+
+static void blankBeside(struct GBAVideoSoftwareRenderer* renderer, int n, int blank) {
+	uint16_t* map = n ? renderer->d.wideMaps[n - 1] : renderer->d.wideMap0;
+	const int top = renderer->bg[n].y >> 3;
+	bool changed = false;
+	int x, y;
+	for (y = top; y < top + 32; ++y) {
+		for (x = 0; x < 64; ++x) {
+			const uint16_t entry = x < 30 ? vramEntry(renderer, n, x, y) : vramEntry(renderer, n, blank & 31, blank >> 5);
+			uint16_t* to = &map[((x & 32) << 5) + (y & 31) * 32 + (x & 31)];
+			changed = changed || *to != entry;
+			*to = entry;
+		}
+	}
+	if (changed) {
+		memset(renderer->scanlineDirty, 0xFF, sizeof(renderer->scanlineDirty));
+	}
+}
+
+/* A room 256 wide, in the map's first half only: the backmost layer's other half is one thing all over, that isn't on the
+ * screen. (Beside it, on the others, is what an earlier room left.) */
+static bool halfWide(const struct GBAVideoSoftwareRenderer* renderer) {
+	int n, x, y, back = -1;
+	for (n = 0; n < 4; ++n) {
+		if (camera[n].on && (back < 0 || renderer->bg[n].priority >= renderer->bg[back].priority)) {
+			back = n;
+		}
+	}
+	if (back < 0 || camera[back].at < 0 || camera[back].at > 16) {
+		return false;
+	}
+	const int top = renderer->bg[back].y >> 3;
+	const uint16_t other = vramEntry(renderer, back, 32, top);
+	for (y = top; y < top + 21; ++y) {
+		for (x = 0; x < 64; ++x) {
+			if ((vramEntry(renderer, back, x, y) == other) != (x >= 32)) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+static void vramMaps(struct GBAVideoSoftwareRenderer* renderer) {
+	const int mode = renderer->dispcnt & 7;
+	uint32_t place = 0, kind = 0;
+	unsigned from = 0;
+	bool moved = false, wide = false;
+	int n, x, y;
+	size_t i;
+	GBAVideoWideStill = 0;
+#ifdef YDWIDE_DEBUG
+	ydWideWhy[0] = 0;
+#endif
+	if ((renderer->dispcnt & 0x80) || mode > 1) {
+		memset(camera, 0, sizeof(camera));
+		return;
+	}
+	for (n = 0; n < 4; ++n) {
+		const struct GBAVideoSoftwareBackground* bg = &renderer->bg[n];
+		struct Camera* c = &camera[n];
+		if (!(renderer->dispcnt & (0x100 << n)) || (mode == 1 && n > 1) || !(bg->size & 1)) {
+			c->on = false;
+			continue;
+		}
+		const uint16_t cnt = board->memory.io[GBA_REG(BG0CNT) + n] & 0xFF8C;
+		const int raw = (int16_t) bg->fullX;
+		const int by = ((raw - c->raw + 256) & 511) - 256;
+		place = place * 0x1F1F1 + (cnt | 1 << n);
+		if (!c->on || c->cnt != cnt || abs(by) > 24) {
+			memset(c, 0, sizeof(*c));
+			c->on = true;
+			c->cnt = cnt;
+			c->at = c->began = c->least = raw;
+		} else {
+			c->at += by;
+			c->moved += abs(by);
+			c->still = by ? 0 : c->still + 1;
+		}
+		c->raw = raw;
+		c->least = c->at < c->least ? c->at : c->least;
+		if (!(game->never & (1 << n))) {
+			wide = true;
+			moved = moved || c->moved >= 8;
+		}
+	}
+	if (!wide) {
+		return;
+	}
+	for (i = 0; i < sizeof(SCENES) / sizeof(*SCENES); ++i) {
+		if (SCENES[i].scene == place && !memcmp(SCENES[i].code, game->code, 3)) {
+			kind = SCENES[i].kind;
+		}
+	}
+	/* (asked anew until something moves: a page may be put up a piece at a time) */
+	for (n = 0; n < 4; ++n) {
+		camera[n].passedRight = camera[n].passedRight || camera[n].at > (kind == FROM_256 ? 632 : kind > STILL_PAGE ? kind * 8 : 512) - 240;
+	}
+	bool stands = kind == STILL_PAGE;
+	for (n = 0; n < 4 && stands; ++n) {
+		stands = !camera[n].on || (game->never & (1 << n)) || ((camera[n].raw & 511) <= 8 && (camera[n].moved < 8 || camera[n].still > 30));
+	}
+	const bool page = stands || (!moved && pageLike(renderer));
+	if (page || kind == PAGE) {
+		WHY(" page%d kind%u %08x", page, kind, place);
+		return;
+	}
+	const bool half = halfWide(renderer);
+	for (n = 0; n < 4; ++n) {
+		const struct GBAVideoSoftwareBackground* bg = &renderer->bg[n];
+		const struct Camera* c = &camera[n];
+		if (!c->on && (renderer->dispcnt & (0x100 << n)) && (mode == 0 || n < 2) && !(bg->size & 1)) {
+			/* 256 wide, in front of all the level's: words. They would begin again beside themselves */
+			bool front = true;
+			for (x = 0; x < 4; ++x) {
+				front = front && (!camera[x].on || bg->priority * 4 + n < renderer->bg[x].priority * 4 + x);
+			}
+			const int words = front ? wordsOnly(renderer, n) : -1;
+			if (words >= 0) {
+				blankBeside(renderer, n, words);
+				from |= 1 << n;
+			}
+			continue;
+		}
+		if (!c->on || (game->never & (1 << n))) {
+			continue;
+		}
+		/* (a level that begins in the map's second half: only if the scene began there, or it is a place on the way) */
+		const int other = kind == FROM_256 || c->began == 256 ? 256 : origin();
+		const int begins = c->least >= other && (other < 256 || kind == FROM_256 || c->began < other + 22) ? other : 0;
+		const bool atLeft = c->least >= begins && c->at < begins + 22;
+		const int words = c->moved ? -1 : wordsOnly(renderer, n);
+		const int ends = half ? 256 : kind == WHOLE_MAP ? 512 : kind == FROM_256 ? 632 : kind > STILL_PAGE ? kind * 8 : 0; /* (the column of pixels the level ends at) */
+		const bool atRight = ends && (half ? c->at <= 16 : !c->passedRight) && c->at > ends - 240 - 22;
+		if (words >= 0) {
+			blankBeside(renderer, n, words);
+			from |= 1 << n;
+			continue;
+		}
+		const int past = drawnTo();
+		const bool late = past != 0;
+		const int known = (bg->x >> 3) + past;
+		if (!atLeft && !atRight && !late) {
+			continue;
+		}
+		uint16_t* map = n ? renderer->d.wideMaps[n - 1] : renderer->d.wideMap0;
+		const int top = bg->y >> 3, first = begins >> 3;
+		bool changed = false;
+		for (y = top; y < top + 32; ++y) {
+			for (x = 0; x < 64; ++x) {
+				int in = x;
+				uint16_t flip = 0;
+				if (atLeft && ((first - 1 - x) & 63) < 4) { /* (what is before the level) */
+					in = first + ((first - 1 - x) & 63);
+					flip = 0x400;
+				} else if (atRight && ((x - ends / 8) & 63) < 4) {
+					in = ends / 8 - 1 - ((x - ends / 8) & 63);
+					flip = 0x400;
+				}
+				if (late && ((x - known - 1) & 63) < 2) {
+					in = known - ((x - known - 1) & 63);
+					flip = 0x400;
+				}
+				const uint16_t entry = vramEntry(renderer, n, in, y) ^ flip;
+				uint16_t* to = &map[((x & 32) << 5) + (y & 31) * 32 + (x & 31)];
+				if (*to != entry) {
+					*to = entry;
+					changed = true;
+				}
+			}
+		}
+		if (changed) {
+			memset(renderer->scanlineDirty, 0xFF, sizeof(renderer->scanlineDirty));
+		}
+		from |= 1 << n;
+	}
+	if (from) {
+		renderer->wideMapLatch = from;
+		renderer->wideMapLatchFrames = 1;
+	}
+	WHY(" ok %08x", place);
+	renderer->wideLatchMask = 0x1F & ~game->never;
+	renderer->wideLatchFrames = 1;
+}
+
 const char* ydWideLoad(struct mCore* core) {
 	static char what[64];
 	const struct YdWidePatch* patch;
@@ -958,6 +1326,10 @@ const char* ydWideLoad(struct mCore* core) {
 			memset(castle, 0, sizeof(castle));
 			castleHeadCount = 0;
 			GBAVideoWideMaps = maps;
+		} else {
+			board = core->board;
+			memset(camera, 0, sizeof(camera));
+				GBAVideoWideMaps = vramMaps;
 		}
 		snprintf(what, sizeof(what), "layers:%s", game->name);
 		return what;
@@ -1082,6 +1454,26 @@ static void bare(struct GBAVideoSoftwareRenderer* renderer, int n, uint16_t* map
 	}
 }
 
+/* The screen's own piece of a layer, and beside it its outermost columns mirrored: for one whose map isn't found (a
+ * sky, a haze) behind or before a level that is. Nothing the game didn't mean to be seen shows, and it moves on. */
+static void mirrored(struct GBAVideoSoftwareRenderer* renderer, int n, uint16_t* map) {
+	const struct GBAVideoSoftwareBackground* bg = &renderer->bg[n];
+	const uint16_t* vram = &renderer->d.vram[bg->screenBase >> 1];
+	const int left = (int16_t) bg->fullX >> 3, right = ((int16_t) bg->fullX + 239) >> 3;
+	int x, y;
+	for (y = 0; y < 32; ++y) {
+		for (x = left - 6; x < left + 37; ++x) {
+			const int from = x < left ? 2 * left - 1 - x : x > right ? 2 * right + 1 - x : x;
+			const uint16_t entry = vram[y * 32 + (from & 31)] ^ (from != x ? 0x400 : 0);
+			uint16_t* at = &map[((x & 32) << 5) + y * 32 + (x & 31)];
+			if (*at != entry) {
+				*at = entry;
+				memset(renderer->scanlineDirty, 0xFF, sizeof(renderer->scanlineDirty));
+			}
+		}
+	}
+}
+
 /* A sky one screen wide: round again, as VRAM has it, but for the two columns past the screen's edge that a game
  * whose sky stands still never drew. */
 static void skyMap(struct GBAVideoSoftwareRenderer* renderer, uint16_t* map) {
@@ -1161,15 +1553,32 @@ static void ends(const struct GBAVideoSoftwareRenderer* renderer, bool dark[2][2
 }
 
 static void maps(struct GBAVideoSoftwareRenderer* renderer) {
-	unsigned from = 0;
-	bool whole = true, beside = false;
+	unsigned from = 0, found = 0, missing = 0;
+	bool beside = false;
 	int n;
 	GBAVideoWideStill = 0;
+#ifdef YDWIDE_DEBUG
+	ydWideWhy[0] = 0;
+#endif
 	if (!game || !game->tile || !board || (renderer->dispcnt & 0x87) > 1 || covered(renderer)) {
 		return;
 	}
+	if (!memcmp(game->code, "B8K", 3) && !(renderer->dispcnt & 0x800)) {
+		return; /* (its games within the game, now and then taken for a level: a level has the sky, BG3) */
+	}
 	bool dark[2][21];
 	ends(renderer, dark);
+	/* the scene, and the layers found in it a frame ago: those are let off with less, or they'd come and go at the limit */
+	static unsigned foundBefore;
+	static uint32_t sceneBefore;
+	uint32_t scene = renderer->dispcnt & 0xF07;
+	for (n = 0; n < 4; ++n) {
+		scene = scene * 31 + (renderer->dispcnt & (0x100 << n) ? renderer->bg[n].screenBase + renderer->bg[n].charBase : 0);
+	}
+	if (scene != sceneBefore) {
+		sceneBefore = scene;
+		foundBefore = 0;
+	}
 	for (n = 0; n < 4; ++n) {
 		const struct GBAVideoSoftwareBackground* bg = &renderer->bg[n];
 		if (!(renderer->dispcnt & (0x100 << n)) || (game->never & (1 << n)) || (bg->size & 1) || ((renderer->dispcnt & 7) == 1 && n > 1)) {
@@ -1187,16 +1596,31 @@ static void maps(struct GBAVideoSoftwareRenderer* renderer) {
 				same += vram[(y & 31) * 32 + (x & 31)] == game->tile(board, n, x, y);
 			}
 		}
+		if (same < 20 * 29 * 3 / 4 && game->look == rowsLook && rows[n].stride && rows[n].start != ~0U && rowsAgree(renderer, n)) {
+			/* the map is right, only not where its rows begin (another level's): they begin somewhere unknown */
+			rows[n].start = ~0U;
+			rows[n].from = 0;
+			same = 0;
+			for (y = top; y < top + 20; ++y) {
+				for (x = left + 1; x < left + 30; ++x) {
+					same += vram[(y & 31) * 32 + (x & 31)] == game->tile(board, n, x, y);
+				}
+			}
+		}
+		if (game->look == exeLook && exeRoom(n)) {
+			same = rowsSame(renderer, n, 0);
+		}
 		const bool round = (game->must & WHOLE) && loops(renderer, n);
-		const bool held = game->look == rowsLook && rows[n].held;
-		if (same < (held ? 20 * 29 / 2 : 20 * 29 * 3 / 4) || (n == 3 && game->tile == castleTile && castle[n].width == 8)) {
+		const bool held = (game->look == rowsLook && rows[n].held) || (game->look != exeLook && (foundBefore & (1 << n)));
+		if (same < (held ? 20 * 29 * 2 / 5 : 20 * 29 * 3 / 4) || (n == 3 && game->tile == castleTile && castle[n].width == 8)) {
 			if ((game->must & WHOLE)) {
 				const int none = edges(renderer, n) ? -1 : nothing(renderer, n);
 				if (none >= 0) {
 					bare(renderer, n, map, none);
 					from |= 1 << n;
 				} else if (!round) {
-					whole = false;
+					missing |= 1 << n;
+					WHY(" bg%d:%d/580 stride%d", n, same, rows[n].stride);
 				}
 			} else if (n == 3 && game->tile == castleTile) {
 				skyMap(renderer, map);
@@ -1206,10 +1630,14 @@ static void maps(struct GBAVideoSoftwareRenderer* renderer) {
 				const int none = game->start == EXE ? nothing(renderer, n) : 0;
 				bare(renderer, n, map, none < 0 ? 0 : none);
 				from |= 1 << n;
+			} else if (game->must & (1 << n)) {
+				missing |= 1 << n;
+				WHY(" bg%d:%d/580 at %d,%d v%04x %04x %04x m%04x %04x %04x", n, same, bg->fullX, bg->fullY, vram[((top+10)&31)*32+((left+10)&31)], vram[((top+18)&31)*32+((left+16)&31)], vram[((top+19)&31)*32+((left+16)&31)], game->tile(board,n,left+10,top+10), game->tile(board,n,left+16,top+18), game->tile(board,n,left+16,top+19));
 			}
 			continue;
 		}
 		from |= 1 << n;
+		found |= 1 << n;
 		const int none = game->start == EXE ? nothing(renderer, n) : 0;
 		int first = -0x8000, last = 0x7FFF, lone[2] = { 0, 0 };
 		if (game->room && game->room(board, renderer, n, &first, &last)) {
@@ -1233,6 +1661,11 @@ static void maps(struct GBAVideoSoftwareRenderer* renderer) {
 			lone[0] = lone[0] || page;
 			lone[1] = lone[1] || page;
 		}
+		/* what is beyond a room: the map's nothing, where that is one (Mario Tennis' and Golf's is a pattern) */
+		int beyond = game->tile(board, n, -1, top + 2);
+		if (game->tile == goldenSun && !emptyTile(renderer, n, beyond)) {
+			beyond = nothing(renderer, n);
+		}
 		for (y = top; y < top + 21; ++y) {
 			for (x = left - 6; x < left + 37; ++x) {
 				const bool shown = x >= left && x <= ((int16_t) bg->fullX + 239) >> 3;
@@ -1241,7 +1674,7 @@ static void maps(struct GBAVideoSoftwareRenderer* renderer) {
 				if (shown) {
 					entry = vram[(y & 31) * 32 + (x & 31)];
 				} else if ((x < first && (lone[0] || dark[0][y - top])) || (x > last && (lone[1] || dark[1][y - top]))) {
-					entry = game->tile(board, n, -1, y);
+					entry = beyond >= 0 ? beyond : game->tile(board, n, x < first ? first + (x & 1) : last - (~x & 1), y);
 				} else {
 					entry = game->tile(board, n, x < first ? first + (x & 1) : x > last ? last - (~x & 1) : x, y);
 				}
@@ -1268,11 +1701,32 @@ static void maps(struct GBAVideoSoftwareRenderer* renderer) {
 	static unsigned lastFrom;
 	static uint32_t lastScene;
 	static int lost;
-	uint32_t scene = renderer->dispcnt & 0xF07;
-	for (n = 0; n < 4; ++n) {
-		scene = scene * 31 + (renderer->dispcnt & (0x100 << n) ? renderer->bg[n].screenBase + renderer->bg[n].charBase : 0);
+	foundBefore = found;
+	bool good = game->must ? found != 0 : from != 0;
+	/* (a layer that blinks, off every fifth frame, was the one the level was known by) */
+	static int since = 99;
+	since = good ? 0 : since < 99 ? since + 1 : 99;
+	good = good || ((game->must & WHOLE) && from && since <= 2);
+	WHY(" %s from%x found%x missing%x must%x", good ? "ok" : "no", from, found, missing, game->must);
+	/* the layers that weren't found, beside one that was */
+	for (n = 0; n < 4 && good; ++n) {
+		if (missing & (1 << n)) {
+			uint16_t* map = n ? renderer->d.wideMaps[n - 1] : renderer->d.wideMap0;
+			bool front = false;
+			int m;
+			for (m = 0; m < 4; ++m) {
+				front = front || ((found & (1 << m)) && renderer->bg[n].priority * 4 + n < renderer->bg[m].priority * 4 + m);
+			}
+			/* (one that stands still before the level is the game's words and numbers: they end with its screen) */
+			const int none = front && !renderer->bg[n].x && !renderer->bg[n].y ? nothing(renderer, n) : -1;
+			if (none >= 0) {
+				bare(renderer, n, map, none);
+			} else {
+				mirrored(renderer, n, map);
+			}
+			from |= 1 << n;
+		}
 	}
-	bool good = from && whole && (from & game->must & 0xF) == (game->must & 0xF);
 	/* a room that ends with the screen: as it is, or someone waiting outside shows in the dark */
 	if (game->start == MINISH && !beside) {
 		good = false;
@@ -1326,27 +1780,127 @@ static void maps(struct GBAVideoSoftwareRenderer* renderer) {
 }
 
 void ydWideFrame(struct mCore* core) {
-	if (!game || game->tile) {
-		return;
-	}
+	(void) core; /* (all of it is done as the frame's first line is drawn: GBAVideoWideMaps) */
+}
+
+/* The sides of a frame that isn't wide (a menu, a title, a battle drawn for 240 pixels): the picture's own edges carried
+ * on, soft and dim, rather than two black bars that come and go with the level; and a change from one to the other goes
+ * over some frames. [width]: the columns of a side. */
+#define SOFT_STEPS 10
+#define CELL 4
+
+#ifdef COLOR_16_BIT /* (libretro's buffer: 5 6 5) */
+static uint32_t spread(mColor p) {
+	const uint32_t a = p & 0x1F, b = p >> 5 & 0x3F, c = p >> 11 & 0x1F;
+	return (a << 3 | a >> 2) | (b << 2 | b >> 4) << 8 | (c << 3 | c >> 2) << 16;
+}
+static mColor packed(uint32_t p) {
+	return (p >> 3 & 0x1F) | (p >> 10 & 0x3F) << 5 | (p >> 19 & 0x1F) << 11;
+}
+#else
+#define spread(P) ((P) & 0xFFFFFF)
+#define packed(P) ((P) | alpha)
+#endif
+
+void ydWideSides(struct mCore* core, mColor* pixels, size_t stride, int width) {
+	static uint32_t side[2][GBA_VIDEO_VERTICAL_PIXELS][32]; /* as last shown */
+	static int step; /* 0: the level's own; SOFT_STEPS: soft */
+	static const struct GBA* of;
 	struct GBA* gba = core->board;
-	struct GBAVideoRenderer* renderer = gba->video.renderer;
-	const uint16_t dispcnt = gba->memory.io[GBA_REG(DISPCNT)];
-	const int mode = dispcnt & 7;
-	unsigned mask = 0x10;
-	bool wide = false;
-	int n;
-	if ((dispcnt & 0x80) || mode > 1) {
+	struct GBAVideoSoftwareRenderer* renderer = (struct GBAVideoSoftwareRenderer*) gba->video.renderer;
+	uint32_t cell[2][GBA_VIDEO_VERTICAL_PIXELS / CELL + 1][32 / CELL + 2][3];
+	const int right = width + GBA_VIDEO_HORIZONTAL_PIXELS;
+	int s, x, y, c;
+	if (width <= 0 || width > 32) {
 		return;
 	}
-	for (n = 0; n < 4; ++n) {
-		if (!(dispcnt & (0x100 << n)) || (game->never & (1 << n)) || (mode == 1 && n >= 2)) {
-			continue;
+	const uint32_t alpha = (uint32_t) pixels[width] & 0xFF000000; /* (32-bit pixels: as the picture's) */
+	(void) alpha;
+	renderer->sideFade = 0;
+	if (of != gba) {
+		of = gba;
+		step = 0;
+		memset(side, 0, sizeof(side));
+	}
+	const bool wide = renderer->xOrigin > 0;
+	if (wide && !step) {
+		for (y = 0; y < GBA_VIDEO_VERTICAL_PIXELS; ++y) {
+			for (x = 0; x < width; ++x) {
+				side[0][y][x] = spread(pixels[y * stride + x]);
+				side[1][y][x] = spread(pixels[y * stride + right + x]);
+			}
 		}
-		mask |= 1 << n;
-		wide = wide || (gba->memory.io[GBA_REG(BG0CNT) + n] & 0x4000);
+		return;
 	}
 	if (wide) {
-		renderer->writeVideoRegister(renderer, GBA_REG_WIDECNT, 0xA500 | mask);
+		/* from the soft ones to the level's: what the renderer drew is needed again next frame */
+		--step;
+		for (y = 0; y < GBA_VIDEO_VERTICAL_PIXELS; ++y) {
+			for (s = 0; s < 2; ++s) {
+				mColor* row = &pixels[y * stride + (s ? right : 0)];
+				for (x = 0; x < width; ++x) {
+					const uint32_t real = spread(row[x]);
+					uint32_t mixed = 0;
+					for (c = 0; c < 24; c += 8) {
+						const int a = side[s][y][x] >> c & 0xFF, b = real >> c & 0xFF;
+						mixed |= (uint32_t) (b + (a - b) * step / (step + 1)) << c;
+					}
+					side[s][y][x] = mixed;
+					row[x] = packed(mixed);
+				}
+			}
+		}
+		memset(renderer->scanlineDirty, 0xFF, sizeof(renderer->scanlineDirty));
+		return;
+	}
+	const int cells = (width + CELL - 1) / CELL;
+	for (s = 0; s < 2; ++s) {
+		for (y = 0; y <= GBA_VIDEO_VERTICAL_PIXELS / CELL; ++y) {
+			for (x = 0; x < cells + 1; ++x) {
+				/* (from its edge inwards, each cell the mean of two across and two down) */
+				uint32_t sum[3] = { 0, 0, 0 };
+				int i, j, n = 0;
+				for (j = -CELL; j < CELL; j += 2) {
+					const int py = y * CELL + j < 0 ? 0 : y * CELL + j > 159 ? 159 : y * CELL + j;
+					for (i = -CELL; i < CELL; i += 2) {
+						const int in = x * CELL + i < 0 ? 0 : x * CELL + i;
+						const uint32_t p = spread(pixels[py * stride + (s ? right - 1 - in : width + in)]);
+						sum[0] += p & 0xFF;
+						sum[1] += p >> 8 & 0xFF;
+						sum[2] += p >> 16 & 0xFF;
+						++n;
+					}
+				}
+				for (c = 0; c < 3; ++c) {
+					cell[s][y][x][c] = sum[c] / n;
+				}
+			}
+		}
+	}
+	if (step < SOFT_STEPS) {
+		++step;
+	}
+	for (y = 0; y < GBA_VIDEO_VERTICAL_PIXELS; ++y) {
+		const int cy = y / CELL, fy = y % CELL;
+		for (s = 0; s < 2; ++s) {
+			for (x = 0; x < width; ++x) {
+				const int in = s ? x : width - 1 - x, cx = in / CELL, fx = in % CELL;
+				/* (dimmer the further out: 50 % beside the picture, 28 % at the edge) */
+				const int light = 128 - 56 * in / width;
+				uint32_t out = 0;
+				for (c = 0; c < 3; ++c) {
+					const int a = cell[s][cy][cx][c] * (CELL - fx) + cell[s][cy][cx + 1][c] * fx;
+					const int b = cell[s][cy + 1][cx][c] * (CELL - fx) + cell[s][cy + 1][cx + 1][c] * fx;
+					int v = (a * (CELL - fy) + b * fy) * light / (CELL * CELL * 256);
+					if (step < SOFT_STEPS) {
+						const int before = side[s][y][x] >> (c * 8) & 0xFF;
+						v = before + (v - before) / (SOFT_STEPS - step + 1);
+					}
+					out |= (uint32_t) v << (c * 8);
+				}
+				side[s][y][x] = out;
+				pixels[y * stride + (s ? right : 0) + x] = packed(out);
+			}
+		}
 	}
 }

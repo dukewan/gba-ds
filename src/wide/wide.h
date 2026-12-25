@@ -16,3 +16,6 @@ bool ydWideCopy(struct mCore* core);
 int ydWideExtra(void);
 /* Before each frame */
 void ydWideFrame(struct mCore* core);
+/* After each frame: the sides of one that isn't wide, in [pixels] (as the core's video buffer), [width] columns each */
+void ydWideSides(struct mCore* core, mColor* pixels, size_t stride, int width);
+

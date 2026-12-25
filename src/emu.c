@@ -963,9 +963,11 @@ void emu_frame(Emu* e, uint32_t keys) {
 	++e->frames;
 	e->core->setKeys(e->core, keys);
 	if (e->wideExtra) ydWideFrame(e->core);
+	const bool blind = e->wideExtra && gba_of(e) && gba_of(e)->video.frameskipCounter > 0; /* (emu_frame_blind) */
 	e->core->runFrame(e->core);
 	if (e->wideExtra) { /* (游典) the middle, where everything else looks */
 		const int w = GBA_W + 2 * e->wideExtra;
+		if (!blind) ydWideSides(e->core, (mColor*) e->wideFb, w, e->wideExtra);
 		for (int y = 0; y < GBA_H; ++y) memcpy(e->fbRaw + y * GBA_W, e->wideFb + y * w + e->wideExtra, GBA_W * sizeof(uint32_t));
 	}
 	if (e->rumble) {
