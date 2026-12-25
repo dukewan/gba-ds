@@ -318,7 +318,7 @@ index ed16917b6..0bb6b1d2b 100644
  CXX_GUARD_END
  
 diff --git a/include/mgba/internal/gba/renderers/video-software.h b/include/mgba/internal/gba/renderers/video-software.h
-index ce918775a..673799766 100644
+index ce918775a..989fdab50 100644
 --- a/include/mgba/internal/gba/renderers/video-software.h
 +++ b/include/mgba/internal/gba/renderers/video-software.h
 @@ -40,6 +40,9 @@ struct GBAVideoSoftwareBackground {
@@ -340,7 +340,7 @@ index ce918775a..673799766 100644
  	struct WindowControl control;
  };
  
-@@ -89,8 +92,28 @@ struct GBAVideoSoftwareRenderer {
+@@ -89,8 +92,39 @@ struct GBAVideoSoftwareRenderer {
  
  	GBARegisterDISPCNT dispcnt;
  
@@ -368,6 +368,17 @@ index ce918775a..673799766 100644
 +	int wideBandLatchFrames;
 +	uint16_t wideMenu;       // this frame's (0: none)
 +	uint16_t wideBand;
++	// 游典: a wide frame's lines are drawn twice, the plain way first: its 240 pixels are the middle, so
++	// nothing of the wide drawing can change what the game shows; only the sides are the second one's.
++	uint8_t midFrame;        // BGs whose map or tiles were switched part way down the last frame (one map won't do for it); bits 4-7: scrolled sideways there
++	bool plainMiddle;        // asked for (youdian/wide.c; not with a ROM patch, which draws for the wide picture)
++	bool plainPass;          // the plain one is being drawn
++	bool plainOamDirty;
++	int plainOamMax;
++	struct GBAVideoRendererSprite plainSprites[128];
++	uint32_t plainRow[GBA_VIDEO_HORIZONTAL_PIXELS];
++	uint8_t wideWrong[GBA_VIDEO_VERTICAL_PIXELS]; // pixels of the middle the two drew differently, by line
++
  	int32_t spriteCyclesRemaining;
  
  	// BLDCNT
@@ -1426,7 +1437,7 @@ index 4f7e9f8d6..f314e7983 100644
  		localX = -(inY % mosaicV) * background->dmx;                                                                  \
  		localY = -(inY % mosaicV) * background->dmy;                                                                  \
 diff --git a/src/gba/renderers/video-software.c b/src/gba/renderers/video-software.c
-index c5bc37b18..e40b169b7 100644
+index c5bc37b18..4ec477247 100644
 --- a/src/gba/renderers/video-software.c
 +++ b/src/gba/renderers/video-software.c
 @@ -48,7 +48,7 @@ static void _updatePalettes(struct GBAVideoSoftwareRenderer* renderer);
@@ -1469,12 +1480,28 @@ index c5bc37b18..e40b169b7 100644
  	}
  }
  
-@@ -215,34 +232,42 @@ static uint16_t GBAVideoSoftwareRendererWriteVideoRegister(struct GBAVideoRender
+@@ -183,6 +200,14 @@ static void GBAVideoSoftwareRendererSaveState(struct GBAVideoRenderer* renderer,
+ 	// TODO
+ }
+ 
++// 游典: whether a BG is scrolled sideways part way down the frame (clouds, water)
++static void _midScroll(struct GBAVideoSoftwareRenderer* softwareRenderer, int n, uint16_t value) {
++	const int by = ((value - softwareRenderer->bg[n].x + 256) & 0x1FF) - 256;
++	if (softwareRenderer->nextY && (by > 7 || by < -7)) {
++		softwareRenderer->midFrame |= 0x10 << n;
++	}
++}
++
+ static uint16_t GBAVideoSoftwareRendererWriteVideoRegister(struct GBAVideoRenderer* renderer, uint32_t address, uint16_t value) {
+ 	struct GBAVideoSoftwareRenderer* softwareRenderer = (struct GBAVideoSoftwareRenderer*) renderer;
+ 	if (renderer->cache) {
+@@ -215,34 +240,46 @@ static uint16_t GBAVideoSoftwareRendererWriteVideoRegister(struct GBAVideoRender
  		GBAVideoSoftwareRendererWriteBGCNT(softwareRenderer, &softwareRenderer->bg[3], value);
  		break;
  	case GBA_REG_BG0HOFS:
 +		softwareRenderer->bg[0].fullX = value;
  		value &= 0x01FF;
++		_midScroll(softwareRenderer, 0, value);
  		softwareRenderer->bg[0].x = value;
  		break;
  	case GBA_REG_BG0VOFS:
@@ -1485,6 +1512,7 @@ index c5bc37b18..e40b169b7 100644
  	case GBA_REG_BG1HOFS:
 +		softwareRenderer->bg[1].fullX = value;
  		value &= 0x01FF;
++		_midScroll(softwareRenderer, 1, value);
  		softwareRenderer->bg[1].x = value;
  		break;
  	case GBA_REG_BG1VOFS:
@@ -1495,6 +1523,7 @@ index c5bc37b18..e40b169b7 100644
  	case GBA_REG_BG2HOFS:
 +		softwareRenderer->bg[2].fullX = value;
  		value &= 0x01FF;
++		_midScroll(softwareRenderer, 2, value);
  		softwareRenderer->bg[2].x = value;
  		break;
  	case GBA_REG_BG2VOFS:
@@ -1505,6 +1534,7 @@ index c5bc37b18..e40b169b7 100644
  	case GBA_REG_BG3HOFS:
 +		softwareRenderer->bg[3].fullX = value;
  		value &= 0x01FF;
++		_midScroll(softwareRenderer, 3, value);
  		softwareRenderer->bg[3].x = value;
  		break;
  	case GBA_REG_BG3VOFS:
@@ -1512,7 +1542,7 @@ index c5bc37b18..e40b169b7 100644
  		value &= 0x01FF;
  		softwareRenderer->bg[3].y = value;
  		break;
-@@ -390,6 +415,38 @@ static uint16_t GBAVideoSoftwareRendererWriteVideoRegister(struct GBAVideoRender
+@@ -390,6 +427,38 @@ static uint16_t GBAVideoSoftwareRendererWriteVideoRegister(struct GBAVideoRender
  	case GBA_REG_MOSAIC:
  		softwareRenderer->mosaic = value;
  		break;
@@ -1551,7 +1581,7 @@ index c5bc37b18..e40b169b7 100644
  	default:
  		mLOG(GBA_VIDEO, GAME_ERROR, "Invalid video register: 0x%03X", address);
  	}
-@@ -443,41 +500,202 @@ static void GBAVideoSoftwareRendererWritePalette(struct GBAVideoRenderer* render
+@@ -443,41 +512,202 @@ static void GBAVideoSoftwareRendererWritePalette(struct GBAVideoRenderer* render
  	memset(softwareRenderer->scanlineDirty, 0xFFFFFFFF, sizeof(softwareRenderer->scanlineDirty));
  }
  
@@ -1670,7 +1700,7 @@ index c5bc37b18..e40b169b7 100644
 +}
 +
 +static void _wideUnclip(struct GBAVideoSoftwareRenderer* softwareRenderer) {
-+	if (GBAVideoWideStill) {
++	if (GBAVideoWideStill && !softwareRenderer->plainPass) {
 +		softwareRenderer->bg[3].wideMap = softwareRenderer->d.wideMaps[2];
 +	}
 +	if (softwareRenderer->wideClipped) {
@@ -1769,7 +1799,110 @@ index c5bc37b18..e40b169b7 100644
  						if (VIDEO_CHECKS && activeWindow >= MAX_WINDOW) {
  							mLOG(GBA_VIDEO, FATAL, "Out of bounds window write will occur");
  							return;
-@@ -567,6 +785,83 @@ static void GBAVideoSoftwareRendererDrawScanline(struct GBAVideoRenderer* render
+@@ -558,6 +788,102 @@ static void GBAVideoSoftwareRendererPrepareWindow(struct GBAVideoSoftwareRendere
+ 	}
+ }
+ 
++static void _drawLayers(struct GBAVideoSoftwareRenderer* softwareRenderer, int y) {
++	GBAVideoSoftwareRendererPreprocessBuffer(softwareRenderer);
++	softwareRenderer->spriteCyclesRemaining = GBARegisterDISPCNTIsHblankIntervalFree(softwareRenderer->dispcnt) ? OBJ_HBLANK_FREE_LENGTH : OBJ_LENGTH;
++	int spriteLayers = GBAVideoSoftwareRendererPreprocessSpriteLayer(softwareRenderer, y);
++
++	int w;
++	unsigned priority;
++	softwareRenderer->end = 0;
++	for (w = 0; w < softwareRenderer->nWindows; ++w) {
++		softwareRenderer->start = softwareRenderer->end;
++		softwareRenderer->end = softwareRenderer->windows[w].endX;
++		softwareRenderer->currentWindow = softwareRenderer->windows[w].control;
++		GBAVideoSoftwareRendererPrepareWindow(softwareRenderer);
++		for (priority = 0; priority < 4; ++priority) {
++			if (spriteLayers & (1 << priority)) {
++				GBAVideoSoftwareRendererPostprocessSprite(softwareRenderer, priority);
++			}
++			if (TEST_LAYER_ENABLED(0) && GBARegisterDISPCNTGetMode(softwareRenderer->dispcnt) < 2) {
++				if (_wideMenuLine(softwareRenderer, y)) {
++					_wideDrawMenuBg0(softwareRenderer, y);
++				} else if (_wideClip(softwareRenderer, 0, y)) {
++					GBAVideoSoftwareRendererDrawBackgroundMode0(softwareRenderer, &softwareRenderer->bg[0], y);
++				}
++			}
++			_wideUnclip(softwareRenderer);
++			if (TEST_LAYER_ENABLED(1) && GBARegisterDISPCNTGetMode(softwareRenderer->dispcnt) < 2 && _wideClip(softwareRenderer, 1, y)) {
++				GBAVideoSoftwareRendererDrawBackgroundMode0(softwareRenderer, &softwareRenderer->bg[1], y);
++			}
++			_wideUnclip(softwareRenderer);
++			if (TEST_LAYER_ENABLED(2) && _wideClip(softwareRenderer, 2, y)) {
++				switch (GBARegisterDISPCNTGetMode(softwareRenderer->dispcnt)) {
++				case 0:
++					GBAVideoSoftwareRendererDrawBackgroundMode0(softwareRenderer, &softwareRenderer->bg[2], y);
++					break;
++				case 1:
++				case 2:
++					GBAVideoSoftwareRendererDrawBackgroundMode2(softwareRenderer, &softwareRenderer->bg[2], y);
++					break;
++				case 3:
++					GBAVideoSoftwareRendererDrawBackgroundMode3(softwareRenderer, &softwareRenderer->bg[2], y);
++					break;
++				case 4:
++					GBAVideoSoftwareRendererDrawBackgroundMode4(softwareRenderer, &softwareRenderer->bg[2], y);
++					break;
++				case 5:
++					GBAVideoSoftwareRendererDrawBackgroundMode5(softwareRenderer, &softwareRenderer->bg[2], y);
++					break;
++				}
++			}
++			_wideUnclip(softwareRenderer);
++			if (TEST_LAYER_ENABLED(3) && _wideClip(softwareRenderer, 3, y)) {
++				switch (GBARegisterDISPCNTGetMode(softwareRenderer->dispcnt)) {
++				case 0:
++					GBAVideoSoftwareRendererDrawBackgroundMode0(softwareRenderer, &softwareRenderer->bg[3], y);
++					break;
++				case 2:
++					GBAVideoSoftwareRendererDrawBackgroundMode2(softwareRenderer, &softwareRenderer->bg[3], y);
++					break;
++				}
++			}
++			_wideUnclip(softwareRenderer);
++		}
++	}
++
++	GBAVideoSoftwareRendererPostprocessBuffer(softwareRenderer);
++}
++
++// 游典: line y as if nothing were wide, into plainRow
++static void _drawPlain(struct GBAVideoSoftwareRenderer* softwareRenderer, int y) {
++	const int xOrigin = softwareRenderer->xOrigin, width = softwareRenderer->width;
++	const uint16_t mask = softwareRenderer->wideMask, menu = softwareRenderer->wideMenu, band = softwareRenderer->wideBand;
++	const uint16_t* maps[4];
++	int n;
++	for (n = 0; n < 4; ++n) {
++		maps[n] = softwareRenderer->bg[n].wideMap;
++		softwareRenderer->bg[n].wideMap = NULL;
++		softwareRenderer->bg[n].yCache = -1;
++	}
++	softwareRenderer->xOrigin = 0;
++	softwareRenderer->width = GBA_VIDEO_HORIZONTAL_PIXELS;
++	softwareRenderer->wideMask = softwareRenderer->wideMenu = softwareRenderer->wideBand = 0;
++	softwareRenderer->plainPass = true;
++	_drawLayers(softwareRenderer, y);
++	softwareRenderer->plainPass = false;
++	memcpy(softwareRenderer->plainRow, softwareRenderer->row, sizeof(softwareRenderer->plainRow));
++	softwareRenderer->xOrigin = xOrigin;
++	softwareRenderer->width = width;
++	softwareRenderer->wideMask = mask;
++	softwareRenderer->wideMenu = menu;
++	softwareRenderer->wideBand = band;
++	for (n = 0; n < 4; ++n) {
++		softwareRenderer->bg[n].wideMap = maps[n];
++		softwareRenderer->bg[n].yCache = -1;
++	}
++}
++
+ static void GBAVideoSoftwareRendererDrawScanline(struct GBAVideoRenderer* renderer, int y) {
+ 	struct GBAVideoSoftwareRenderer* softwareRenderer = (struct GBAVideoSoftwareRenderer*) renderer;
+ 
+@@ -567,6 +893,83 @@ static void GBAVideoSoftwareRendererDrawScanline(struct GBAVideoRenderer* render
  		softwareRenderer->nextY = y + 1;
  	}
  
@@ -1853,7 +1986,7 @@ index c5bc37b18..e40b169b7 100644
  	bool dirty = softwareRenderer->scanlineDirty[y >> 5] & (1U << (y & 0x1F));
  	if (memcmp(softwareRenderer->nextIo, softwareRenderer->cache[y].io, sizeof(softwareRenderer->nextIo))) {
  		memcpy(softwareRenderer->cache[y].io, softwareRenderer->nextIo, sizeof(softwareRenderer->nextIo));
-@@ -611,9 +906,32 @@ static void GBAVideoSoftwareRendererDrawScanline(struct GBAVideoRenderer* render
+@@ -611,71 +1014,54 @@ static void GBAVideoSoftwareRendererDrawScanline(struct GBAVideoRenderer* render
  	CLEAN_SCANLINE(softwareRenderer, y);
  
  	mColor* row = &softwareRenderer->outputBuffer[softwareRenderer->outputBufferStride * y];
@@ -1883,51 +2016,87 @@ index c5bc37b18..e40b169b7 100644
  	if (GBARegisterDISPCNTIsForcedBlank(softwareRenderer->dispcnt)) {
  		int x;
 -		for (x = 0; x < GBA_VIDEO_HORIZONTAL_PIXELS; ++x) {
++		softwareRenderer->wideWrong[y] = 0;
 +		for (x = 0; x < softwareRenderer->width; ++x) {
  			row[x] = M_COLOR_WHITE;
  		}
  		return;
-@@ -636,12 +954,18 @@ static void GBAVideoSoftwareRendererDrawScanline(struct GBAVideoRenderer* render
- 				GBAVideoSoftwareRendererPostprocessSprite(softwareRenderer, priority);
- 			}
- 			if (TEST_LAYER_ENABLED(0) && GBARegisterDISPCNTGetMode(softwareRenderer->dispcnt) < 2) {
--				GBAVideoSoftwareRendererDrawBackgroundMode0(softwareRenderer, &softwareRenderer->bg[0], y);
-+				if (_wideMenuLine(softwareRenderer, y)) {
-+					_wideDrawMenuBg0(softwareRenderer, y);
-+				} else if (_wideClip(softwareRenderer, 0, y)) {
-+					GBAVideoSoftwareRendererDrawBackgroundMode0(softwareRenderer, &softwareRenderer->bg[0], y);
-+				}
- 			}
--			if (TEST_LAYER_ENABLED(1) && GBARegisterDISPCNTGetMode(softwareRenderer->dispcnt) < 2) {
-+			_wideUnclip(softwareRenderer);
-+			if (TEST_LAYER_ENABLED(1) && GBARegisterDISPCNTGetMode(softwareRenderer->dispcnt) < 2 && _wideClip(softwareRenderer, 1, y)) {
- 				GBAVideoSoftwareRendererDrawBackgroundMode0(softwareRenderer, &softwareRenderer->bg[1], y);
- 			}
--			if (TEST_LAYER_ENABLED(2)) {
-+			_wideUnclip(softwareRenderer);
-+			if (TEST_LAYER_ENABLED(2) && _wideClip(softwareRenderer, 2, y)) {
- 				switch (GBARegisterDISPCNTGetMode(softwareRenderer->dispcnt)) {
- 				case 0:
- 					GBAVideoSoftwareRendererDrawBackgroundMode0(softwareRenderer, &softwareRenderer->bg[2], y);
-@@ -661,7 +985,8 @@ static void GBAVideoSoftwareRendererDrawScanline(struct GBAVideoRenderer* render
- 					break;
- 				}
- 			}
--			if (TEST_LAYER_ENABLED(3)) {
-+			_wideUnclip(softwareRenderer);
-+			if (TEST_LAYER_ENABLED(3) && _wideClip(softwareRenderer, 3, y)) {
- 				switch (GBARegisterDISPCNTGetMode(softwareRenderer->dispcnt)) {
- 				case 0:
- 					GBAVideoSoftwareRendererDrawBackgroundMode0(softwareRenderer, &softwareRenderer->bg[3], y);
-@@ -671,6 +996,7 @@ static void GBAVideoSoftwareRendererDrawScanline(struct GBAVideoRenderer* render
- 					break;
- 				}
- 			}
-+			_wideUnclip(softwareRenderer);
- 		}
  	}
  
-@@ -706,7 +1032,7 @@ static void GBAVideoSoftwareRendererDrawScanline(struct GBAVideoRenderer* render
+-	GBAVideoSoftwareRendererPreprocessBuffer(softwareRenderer);
+-	softwareRenderer->spriteCyclesRemaining = GBARegisterDISPCNTIsHblankIntervalFree(softwareRenderer->dispcnt) ? OBJ_HBLANK_FREE_LENGTH : OBJ_LENGTH;
+-	int spriteLayers = GBAVideoSoftwareRendererPreprocessSpriteLayer(softwareRenderer, y);
+-
+-	int w;
+-	unsigned priority;
+-	softwareRenderer->end = 0;
+-	for (w = 0; w < softwareRenderer->nWindows; ++w) {
+-		softwareRenderer->start = softwareRenderer->end;
+-		softwareRenderer->end = softwareRenderer->windows[w].endX;
+-		softwareRenderer->currentWindow = softwareRenderer->windows[w].control;
+-		GBAVideoSoftwareRendererPrepareWindow(softwareRenderer);
+-		for (priority = 0; priority < 4; ++priority) {
+-			if (spriteLayers & (1 << priority)) {
+-				GBAVideoSoftwareRendererPostprocessSprite(softwareRenderer, priority);
+-			}
+-			if (TEST_LAYER_ENABLED(0) && GBARegisterDISPCNTGetMode(softwareRenderer->dispcnt) < 2) {
+-				GBAVideoSoftwareRendererDrawBackgroundMode0(softwareRenderer, &softwareRenderer->bg[0], y);
+-			}
+-			if (TEST_LAYER_ENABLED(1) && GBARegisterDISPCNTGetMode(softwareRenderer->dispcnt) < 2) {
+-				GBAVideoSoftwareRendererDrawBackgroundMode0(softwareRenderer, &softwareRenderer->bg[1], y);
+-			}
+-			if (TEST_LAYER_ENABLED(2)) {
+-				switch (GBARegisterDISPCNTGetMode(softwareRenderer->dispcnt)) {
+-				case 0:
+-					GBAVideoSoftwareRendererDrawBackgroundMode0(softwareRenderer, &softwareRenderer->bg[2], y);
+-					break;
+-				case 1:
+-				case 2:
+-					GBAVideoSoftwareRendererDrawBackgroundMode2(softwareRenderer, &softwareRenderer->bg[2], y);
+-					break;
+-				case 3:
+-					GBAVideoSoftwareRendererDrawBackgroundMode3(softwareRenderer, &softwareRenderer->bg[2], y);
+-					break;
+-				case 4:
+-					GBAVideoSoftwareRendererDrawBackgroundMode4(softwareRenderer, &softwareRenderer->bg[2], y);
+-					break;
+-				case 5:
+-					GBAVideoSoftwareRendererDrawBackgroundMode5(softwareRenderer, &softwareRenderer->bg[2], y);
+-					break;
+-				}
+-			}
+-			if (TEST_LAYER_ENABLED(3)) {
+-				switch (GBARegisterDISPCNTGetMode(softwareRenderer->dispcnt)) {
+-				case 0:
+-					GBAVideoSoftwareRendererDrawBackgroundMode0(softwareRenderer, &softwareRenderer->bg[3], y);
+-					break;
+-				case 2:
+-					GBAVideoSoftwareRendererDrawBackgroundMode2(softwareRenderer, &softwareRenderer->bg[3], y);
+-					break;
+-				}
+-			}
++	const bool twice = softwareRenderer->plainMiddle && softwareRenderer->xOrigin > 0;
++	if (twice) {
++		_drawPlain(softwareRenderer, y);
++	}
++	_drawLayers(softwareRenderer, y);
++	softwareRenderer->wideWrong[y] = 0;
++	if (twice) {
++		uint32_t* middle = &softwareRenderer->row[softwareRenderer->xOrigin];
++		int x, wrong = 0;
++		for (x = 0; x < GBA_VIDEO_HORIZONTAL_PIXELS; ++x) {
++			wrong += ((middle[x] ^ softwareRenderer->plainRow[x]) & 0xFFFFFF) != 0;
++			middle[x] = softwareRenderer->plainRow[x];
+ 		}
++		softwareRenderer->wideWrong[y] = wrong;
+ 	}
+ 
+-	GBAVideoSoftwareRendererPostprocessBuffer(softwareRenderer);
+-
+ 	if (GBARegisterDISPCNTGetMode(softwareRenderer->dispcnt) != 0) {
+ 		if (softwareRenderer->bg[2].enabled == ENABLED_MAX) {
+ 			softwareRenderer->bg[2].sx += softwareRenderer->bg[2].dmx;
+@@ -706,7 +1092,7 @@ static void GBAVideoSoftwareRendererDrawScanline(struct GBAVideoRenderer* render
  
  	int x;
  	if (softwareRenderer->stereo) {
@@ -1936,7 +2105,7 @@ index c5bc37b18..e40b169b7 100644
  			row[x] = softwareRenderer->row[x] & (M_COLOR_RED | M_COLOR_BLUE);
  			row[x] |= softwareRenderer->row[x + 1] & M_COLOR_GREEN;
  			row[x + 1] = softwareRenderer->row[x + 1] & (M_COLOR_RED | M_COLOR_BLUE);
-@@ -719,16 +1045,30 @@ static void GBAVideoSoftwareRendererDrawScanline(struct GBAVideoRenderer* render
+@@ -719,16 +1105,30 @@ static void GBAVideoSoftwareRendererDrawScanline(struct GBAVideoRenderer* render
  		}
  	} else {
  #ifdef COLOR_16_BIT
@@ -1969,7 +2138,7 @@ index c5bc37b18..e40b169b7 100644
  }
  
  static void GBAVideoSoftwareRendererFinishFrame(struct GBAVideoRenderer* renderer) {
-@@ -784,7 +1124,7 @@ static void GBAVideoSoftwareRendererPutPixels(struct GBAVideoRenderer* renderer,
+@@ -784,7 +1184,7 @@ static void GBAVideoSoftwareRendererPutPixels(struct GBAVideoRenderer* renderer,
  	const mColor* colorPixels = pixels;
  	unsigned i;
  	for (i = 0; i < GBA_VIDEO_VERTICAL_PIXELS; ++i) {
@@ -1978,7 +2147,19 @@ index c5bc37b18..e40b169b7 100644
  	}
  }
  
-@@ -893,14 +1233,14 @@ void GBAVideoSoftwareRendererStepWindow(struct GBAVideoSoftwareRenderer* softwar
+@@ -818,7 +1218,10 @@ static void GBAVideoSoftwareRendererUpdateDISPCNT(struct GBAVideoSoftwareRendere
+ }
+ 
+ static void GBAVideoSoftwareRendererWriteBGCNT(struct GBAVideoSoftwareRenderer* renderer, struct GBAVideoSoftwareBackground* bg, uint16_t value) {
+-	UNUSED(renderer);
++	if (renderer->nextY && (bg->charBase != GBARegisterBGCNTGetCharBase(value) << 14 ||
++	    bg->screenBase != GBARegisterBGCNTGetScreenBase(value) << 11 || bg->size != GBARegisterBGCNTGetSize(value))) {
++		renderer->midFrame |= 1 << (bg - renderer->bg);
++	}
+ 	bg->priority = GBARegisterBGCNTGetPriority(value);
+ 	bg->charBase = GBARegisterBGCNTGetCharBase(value) << 14;
+ 	bg->mosaic = GBARegisterBGCNTGetMosaic(value);
+@@ -893,14 +1296,14 @@ void GBAVideoSoftwareRendererStepWindow(struct GBAVideoSoftwareRenderer* softwar
  
  void GBAVideoSoftwareRendererPreprocessBuffer(struct GBAVideoSoftwareRenderer* softwareRenderer) {
  	int x;
@@ -1995,16 +2176,36 @@ index c5bc37b18..e40b169b7 100644
  	softwareRenderer->nWindows = 1;
  	if (GBARegisterDISPCNTIsWin0Enable(softwareRenderer->dispcnt) || GBARegisterDISPCNTIsWin1Enable(softwareRenderer->dispcnt) || GBARegisterDISPCNTIsObjwinEnable(softwareRenderer->dispcnt)) {
  		softwareRenderer->windows[0].control = softwareRenderer->winout;
-@@ -1021,7 +1361,7 @@ int GBAVideoSoftwareRendererPreprocessSpriteLayer(struct GBAVideoSoftwareRendere
+@@ -1020,16 +1423,24 @@ int GBAVideoSoftwareRendererPreprocessSpriteLayer(struct GBAVideoSoftwareRendere
+ 	int w;
  	int spriteLayers = 0;
  	if (GBARegisterDISPCNTIsObjEnable(renderer->dispcnt) && !renderer->d.disableOBJ) {
- 		if (renderer->oamDirty) {
+-		if (renderer->oamDirty) {
 -			renderer->oamMax = GBAVideoRendererCleanOAM(renderer->d.oam->obj, renderer->sprites, renderer->objOffsetY);
-+			renderer->oamMax = GBAVideoRendererCleanOAMWide(renderer->d.oam->obj, renderer->sprites, renderer->objOffsetY, renderer->xOrigin);
++		struct GBAVideoRendererSprite* sprites = renderer->plainPass ? renderer->plainSprites : renderer->sprites;
++		if (renderer->plainPass) {
++			if (renderer->oamDirty || renderer->plainOamDirty) {
++				renderer->plainOamMax = GBAVideoRendererCleanOAMWide(renderer->d.oam->obj, sprites, renderer->objOffsetY, 0);
++				renderer->plainOamDirty = false;
++			}
++		} else if (renderer->oamDirty) {
++			renderer->oamMax = GBAVideoRendererCleanOAMWide(renderer->d.oam->obj, sprites, renderer->objOffsetY, renderer->xOrigin);
  			renderer->oamDirty = false;
++			renderer->plainOamDirty = !renderer->plainMiddle || !renderer->xOrigin;
  		}
++		const int oamMax = renderer->plainPass ? renderer->plainOamMax : renderer->oamMax;
  		int mosaicV = GBAMosaicControlGetObjV(renderer->mosaic) + 1;
-@@ -1058,8 +1398,20 @@ int GBAVideoSoftwareRendererPreprocessSpriteLayer(struct GBAVideoSoftwareRendere
+ 		int mosaicY = y - (y % mosaicV);
+ 		int lastIndex = 0;
+ 		int i;
+-		for (i = 0; i < renderer->oamMax; ++i) {
+-			struct GBAVideoRendererSprite* sprite = &renderer->sprites[i];
++		for (i = 0; i < oamMax; ++i) {
++			struct GBAVideoRendererSprite* sprite = &sprites[i];
+ 			int localY = y;
+ 			renderer->end = 0;
+ 			renderer->spriteCyclesRemaining -= 2 * (sprite->index - lastIndex);
+@@ -1058,8 +1469,20 @@ int GBAVideoSoftwareRendererPreprocessSpriteLayer(struct GBAVideoSoftwareRendere
  					continue;
  				}
  
@@ -2028,10 +2229,16 @@ index c5bc37b18..e40b169b7 100644
  			renderer->spriteCyclesRemaining -= sprite->cycles;
  		}
 diff --git a/src/platform/libretro/libretro.c b/src/platform/libretro/libretro.c
-index 12e79131c..bfc1a4ee6 100644
+index 12e79131c..6a00656fe 100644
 --- a/src/platform/libretro/libretro.c
 +++ b/src/platform/libretro/libretro.c
-@@ -27,6 +27,7 @@
+@@ -22,11 +22,13 @@
+ #include <mgba/gba/core.h>
+ #include <mgba/gba/interface.h>
+ #include <mgba/internal/gba/gba.h>
++#include <mgba/internal/gba/input.h>
+ #endif
+ #include <mgba-util/memory.h>
  #include <mgba-util/vfs.h>
  
  #include "libretro_core_options.h"
@@ -2039,7 +2246,7 @@ index 12e79131c..bfc1a4ee6 100644
  
  #define GB_SAMPLES 512
  /* An alpha factor of 1/180 is *somewhat* equivalent
-@@ -35,7 +36,7 @@
+@@ -35,7 +37,7 @@
  #define SAMPLES_PER_FRAME_MOVING_AVG_ALPHA (1.0f / 180.0f)
  #define EVENT_RATE 60
  
@@ -2048,7 +2255,7 @@ index 12e79131c..bfc1a4ee6 100644
  #define VIDEO_HEIGHT_MAX 224
  #define VIDEO_BUFF_SIZE  (VIDEO_WIDTH_MAX * VIDEO_HEIGHT_MAX * sizeof(mColor))
  
-@@ -95,6 +96,7 @@ static unsigned imcapWidth;
+@@ -95,6 +97,7 @@ static unsigned imcapWidth;
  static unsigned imcapHeight;
  static size_t camStride;
  static bool deferredSetup = false;
@@ -2056,7 +2263,102 @@ index 12e79131c..bfc1a4ee6 100644
  static bool useBitmasks = true;
  static bool envVarsUpdated;
  static int32_t tiltX = 0;
-@@ -612,10 +614,13 @@ void retro_run(void) {
+@@ -246,6 +249,8 @@ static void _updateGbPal(void) {
+ }
+ #endif
+ 
++#include "postprocess.h"
++
+ static void _reloadSettings(void) {
+ 	struct mCoreOptions opts = {
+ 		.useBios = true,
+@@ -339,6 +344,9 @@ static void _reloadSettings(void) {
+ 
+ 	mCoreConfigLoadDefaults(&core->config, &opts);
+ 	mCoreLoadConfig(core);
++#ifdef COLOR_16_BIT
++	_loadPostProcessingSettings();
++#endif
+ }
+ 
+ static void _doDeferredSetup(void) {
+@@ -445,6 +453,8 @@ void retro_init(void) {
+ 	struct retro_input_descriptor inputDescriptors[] = {
+ 		{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A, "A" },
+ 		{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_B, "B" },
++		{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_X, "Turbo A" },
++		{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_Y, "Turbo B" },
+ 		{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_SELECT, "Select" },
+ 		{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_START, "Start" },
+ 		{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_RIGHT, "Right" },
+@@ -453,6 +463,8 @@ void retro_init(void) {
+ 		{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_DOWN, "Down" },
+ 		{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R, "R" },
+ 		{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L, "L" },
++		{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R2, "Turbo R" },
++		{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L2, "Turbo L" },
+ 		{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R3, "Brighten Solar Sensor" },
+ 		{ 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L3, "Darken Solar Sensor" },
+ 		{ 0 }
+@@ -514,6 +526,9 @@ void retro_init(void) {
+ 
+ void retro_deinit(void) {
+ 	free(outputBuffer);
++#ifdef COLOR_16_BIT
++	_deinitPostProcessing();
++#endif
+ 
+ 	if (audioSampleBuffer) {
+ 		free(audioSampleBuffer);
+@@ -542,6 +557,20 @@ void retro_deinit(void) {
+ 	audioLowPassRightPrev = 0;
+ }
+ 
++/* X / Y / L2 / R2 press A / B / L / R by themselves while held, as libretro's own mGBA has them (a frame in two). */
++static uint16_t _cycleTurbo(bool a, bool b, bool l, bool r) {
++	static int turboClock = 0;
++	static bool down = false;
++	if (++turboClock >= 2) {
++		turboClock = 0;
++		down = !down;
++	}
++	if (!down) {
++		return 0;
++	}
++	return (a << GBA_KEY_A) | (b << GBA_KEY_B) | (l << GBA_KEY_L) | (r << GBA_KEY_R);
++}
++
+ void retro_run(void) {
+ 	if (deferredSetup) {
+ 		_doDeferredSetup();
+@@ -564,6 +593,9 @@ void retro_run(void) {
+ 		}
+ 
+ 		_loadAudioLowPassFilterSettings();
++#ifdef COLOR_16_BIT
++		_loadPostProcessingSettings();
++#endif
+ 		var.key = "mgba_frameskip";
+ 		var.value = 0;
+ 		if (environCallback(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
+@@ -583,10 +615,16 @@ void retro_run(void) {
+ 		for (i = 0; i < sizeof(keymap) / sizeof(*keymap); ++i) {
+ 			keys |= ((joypadMask >> keymap[i]) & 1) << i;
+ 		}
++		keys |= _cycleTurbo((joypadMask >> RETRO_DEVICE_ID_JOYPAD_X) & 1, (joypadMask >> RETRO_DEVICE_ID_JOYPAD_Y) & 1,
++		                    (joypadMask >> RETRO_DEVICE_ID_JOYPAD_L2) & 1, (joypadMask >> RETRO_DEVICE_ID_JOYPAD_R2) & 1);
+ 	} else {
+ 		for (i = 0; i < sizeof(keymap) / sizeof(*keymap); ++i) {
+ 			keys |= (!!inputCallback(0, RETRO_DEVICE_JOYPAD, 0, keymap[i])) << i;
+ 		}
++		keys |= _cycleTurbo(inputCallback(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_X),
++		                    inputCallback(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_Y),
++		                    inputCallback(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L2),
++		                    inputCallback(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R2));
+ 	}
+ 	core->setKeys(core, keys);
+ 
+@@ -612,10 +650,22 @@ void retro_run(void) {
  		}
  	}
  
@@ -2067,11 +2369,20 @@ index 12e79131c..bfc1a4ee6 100644
  	unsigned width, height;
  	core->currentVideoSize(core, &width, &height);
 -	videoCallback(outputBuffer, width, height, BYTES_PER_PIXEL * 256);
++	if (ydWide) {
++		ydWideSides(core, outputBuffer, VIDEO_WIDTH_MAX, ((int) width - 240) / 2);
++	}
++#ifdef COLOR_16_BIT
++	if (videoPostProcess) {
++		videoPostProcess(width, height);
++		videoCallback(ppOutputBuffer, width, height, BYTES_PER_PIXEL * VIDEO_WIDTH_MAX);
++	} else
++#endif
 +	videoCallback(outputBuffer, width, height, BYTES_PER_PIXEL * VIDEO_WIDTH_MAX);
  
  #ifdef M_CORE_GBA
  	if (core->platform(core) == mPLATFORM_GBA) {
-@@ -925,7 +930,35 @@ bool retro_load_game(const struct retro_game_info* game) {
+@@ -925,7 +975,35 @@ bool retro_load_game(const struct retro_game_info* game) {
  	memset(savedata, 0xFF, GBA_SIZE_FLASH1M);
  
  	_reloadSettings();
@@ -2108,7 +2419,7 @@ index 12e79131c..bfc1a4ee6 100644
  
  	const char* sysDir = 0;
 diff --git a/src/platform/libretro/libretro_core_options.h b/src/platform/libretro/libretro_core_options.h
-index f0a4b3f04..860985861 100644
+index f0a4b3f04..997d004b3 100644
 --- a/src/platform/libretro/libretro_core_options.h
 +++ b/src/platform/libretro/libretro_core_options.h
 @@ -79,6 +79,23 @@ struct retro_core_option_v2_category option_cats_us[] = {
@@ -2135,6 +2446,814 @@ index f0a4b3f04..860985861 100644
     {
        "mgba_gb_model",
        "Game Boy Model (Restart)",
+@@ -169,6 +186,39 @@ struct retro_core_option_v2_definition option_defs_us[] = {
+       },
+       "ON"
+    },
++   {
++      "mgba_color_correction",
++      "Color Correction",
++      NULL,
++      "Adjusts output colors to match the display of real GBA/GBC hardware.",
++      NULL,
++      "video",
++      {
++         { "OFF",  "disabled" },
++         { "GBA",  "Game Boy Advance" },
++         { "GBC",  "Game Boy Color" },
++         { "Auto", NULL },
++         { NULL, NULL },
++      },
++      "OFF"
++   },
++   {
++      "mgba_interframe_blending",
++      "Interframe Blending",
++      NULL,
++      "Simulates LCD ghosting effects. 'Simple' performs a 50:50 mix of the current and previous frames. 'Smart' attempts to detect screen flickering, and only performs a 50:50 mix on affected pixels. 'LCD Ghosting' mimics natural LCD response times by combining multiple buffered frames. 'Simple' or 'Smart' blending is required when playing games that aggressively exploit LCD ghosting for transparency effects (Wave Race, Chikyuu Kaihou Gun ZAS, F-Zero, the Boktai series...).",
++      NULL,
++      "video",
++      {
++         { "OFF",               "disabled" },
++         { "mix",               "Simple" },
++         { "mix_smart",         "Smart" },
++         { "lcd_ghosting",      "LCD Ghosting (Accurate)" },
++         { "lcd_ghosting_fast", "LCD Ghosting (Fast)" },
++         { NULL, NULL },
++      },
++      "OFF"
++   },
+    {
+       "mgba_audio_low_pass_filter",
+       "Audio Filter",
+diff --git a/src/platform/libretro/postprocess.h b/src/platform/libretro/postprocess.h
+new file mode 100644
+index 000000000..0aa1d0fee
+--- /dev/null
++++ b/src/platform/libretro/postprocess.h
+@@ -0,0 +1,762 @@
++/* Colour correction and interframe blending, as libretro's mGBA has them (github.com/libretro/mgba 0756cfb,
++ * src/platform/libretro/libretro.c, MPL-2.0): upstream's own port, which 游典's widescreen build is made from, has
++ * neither, and both had gone from the App with it (2.47.0). Included by libretro.c alone. */
++#ifdef COLOR_16_BIT
++/* Colour correction */
++#define CC_TARGET_GAMMA   2.2f
++#define CC_RGB_MAX        31.0f
++
++/* > Note: GBC and GBA share almost identical
++ *   colour space, but we maintain independent
++ *   values in case of future adjustments */
++#define GBC_CC_LUM        0.94f
++#define GBC_CC_R          0.82f
++#define GBC_CC_G          0.665f
++#define GBC_CC_B          0.73f
++#define GBC_CC_RG         0.125f
++#define GBC_CC_RB         0.195f
++#define GBC_CC_GR         0.24f
++#define GBC_CC_GB         0.075f
++#define GBC_CC_BR        -0.06f
++#define GBC_CC_BG         0.21f
++#define GBC_CC_GAMMA_ADJ -0.5f
++
++#define GBA_CC_LUM        0.94f
++#define GBA_CC_R          0.82f
++#define GBA_CC_G          0.665f
++#define GBA_CC_B          0.73f
++#define GBA_CC_RG         0.125f
++#define GBA_CC_RB         0.195f
++#define GBA_CC_GR         0.24f
++#define GBA_CC_GB         0.075f
++#define GBA_CC_BR        -0.06f
++#define GBA_CC_BG         0.21f
++#define GBA_CC_GAMMA_ADJ  1.0f
++
++static mColor* ccLUT               = NULL;
++static unsigned ccType             = 0;
++static bool colorCorrectionEnabled = false;
++
++static void _initColorCorrection(void) {
++
++	/* Constants */
++	static const float displayGammaInv = 1.0f / CC_TARGET_GAMMA;
++	static const float rgbMaxInv = 1.0f / CC_RGB_MAX;
++
++	/* Variables */
++	enum GBModel model = GB_MODEL_AUTODETECT;
++	float ccLum;
++	float ccR;
++	float ccG;
++	float ccB;
++	float ccRG;
++	float ccRB;
++	float ccGR;
++	float ccGB;
++	float ccBR;
++	float ccBG;
++	float adjustedGamma;
++	size_t color;
++
++	/* Set colour correction parameters */
++	colorCorrectionEnabled = false;
++	switch (ccType) {
++		case 1:
++			model = GB_MODEL_AGB;
++			break;
++		case 2:
++			model = GB_MODEL_CGB;
++			break;
++		case 3:
++			{
++				/* Autodetect
++				 * (Note: This is somewhat clumsy due to the
++				 *  M_CORE_GBA & M_CORE_GB defines... */
++#ifdef M_CORE_GBA
++				if (core->platform(core) == mPLATFORM_GBA) {
++					model = GB_MODEL_AGB;
++				}
++#endif
++
++#ifdef M_CORE_GB
++				if (model != GB_MODEL_AGB) {
++					if (core->platform(core) == mPLATFORM_GB) {
++
++						const char* modelName = mCoreConfigGetValue(&core->config, "gb.model");
++						struct GB* gb = core->board;
++
++						if (modelName) {
++							gb->model = GBNameToModel(modelName);
++						} else {
++							GBDetectModel(gb);
++						}
++
++						if (gb->model == GB_MODEL_CGB) {
++							model = GB_MODEL_CGB;
++						}
++					}
++				}
++#endif
++			}
++			break;
++		default:
++			return;
++	}
++
++	switch (model) {
++		case GB_MODEL_AGB:
++			ccLum = GBA_CC_LUM;
++			ccR   = GBA_CC_R;
++			ccG   = GBA_CC_G;
++			ccB   = GBA_CC_B;
++			ccRG  = GBA_CC_RG;
++			ccRB  = GBA_CC_RB;
++			ccGR  = GBA_CC_GR;
++			ccGB  = GBA_CC_GB;
++			ccBR  = GBA_CC_BR;
++			ccBG  = GBA_CC_BG;
++			adjustedGamma = CC_TARGET_GAMMA + GBA_CC_GAMMA_ADJ;
++			break;
++		case GB_MODEL_CGB:
++			ccLum = GBC_CC_LUM;
++			ccR   = GBC_CC_R;
++			ccG   = GBC_CC_G;
++			ccB   = GBC_CC_B;
++			ccRG  = GBC_CC_RG;
++			ccRB  = GBC_CC_RB;
++			ccGR  = GBC_CC_GR;
++			ccGB  = GBC_CC_GB;
++			ccBR  = GBC_CC_BR;
++			ccBG  = GBC_CC_BG;
++			adjustedGamma = CC_TARGET_GAMMA + GBC_CC_GAMMA_ADJ;
++			break;
++		default:
++			return;
++	}
++
++	/* Allocate look-up table buffer, if required */
++	if (!ccLUT) {
++		size_t lutSize = 65536 * sizeof(mColor);
++		ccLUT = malloc(lutSize);
++		if (!ccLUT) {
++			return;
++		}
++		memset(ccLUT, 0xFF, lutSize);
++	}
++
++	/* If we get this far, then colour correction is enabled... */
++	colorCorrectionEnabled = true;
++
++	/* Populate colour correction look-up table
++	 * Note: This is somewhat slow (~100 ms on desktop),
++	 * but using precompiled look-up tables would double
++	 * the memory requirements, and make updating colour
++	 * correction parameters an absolute nightmare...) */
++	for (color = 0; color < 65536; color++) {
++		unsigned rFinal = 0;
++		unsigned gFinal = 0;
++		unsigned bFinal = 0;
++		/* Extract values from RGB565 input */
++		const unsigned r = color >> 11 & 0x1F;
++		const unsigned g = color >>  6 & 0x1F;
++		const unsigned b = color       & 0x1F;
++		/* Perform gamma expansion */
++		float rFloat = pow((float)r * rgbMaxInv, adjustedGamma);
++		float gFloat = pow((float)g * rgbMaxInv, adjustedGamma);
++		float bFloat = pow((float)b * rgbMaxInv, adjustedGamma);
++		/* Perform colour mangling */
++		float rCorrect = ccLum * ((ccR  * rFloat) + (ccGR * gFloat) + (ccBR * bFloat));
++		float gCorrect = ccLum * ((ccRG * rFloat) + (ccG  * gFloat) + (ccBG * bFloat));
++		float bCorrect = ccLum * ((ccRB * rFloat) + (ccGB * gFloat) + (ccB  * bFloat));
++		/* Range check... */
++		rCorrect = rCorrect > 0.0f ? rCorrect : 0.0f;
++		gCorrect = gCorrect > 0.0f ? gCorrect : 0.0f;
++		bCorrect = bCorrect > 0.0f ? bCorrect : 0.0f;
++		/* Perform gamma compression */
++		rCorrect = pow(rCorrect, displayGammaInv);
++		gCorrect = pow(gCorrect, displayGammaInv);
++		bCorrect = pow(bCorrect, displayGammaInv);
++		/* Range check... */
++		rCorrect = rCorrect > 1.0f ? 1.0f : rCorrect;
++		gCorrect = gCorrect > 1.0f ? 1.0f : gCorrect;
++		bCorrect = bCorrect > 1.0f ? 1.0f : bCorrect;
++		/* Convert back to RGB565 */
++		rFinal = (unsigned)((rCorrect * CC_RGB_MAX) + 0.5f) & 0x1F;
++		gFinal = (unsigned)((gCorrect * CC_RGB_MAX) + 0.5f) & 0x1F;
++		bFinal = (unsigned)((bCorrect * CC_RGB_MAX) + 0.5f) & 0x1F;
++		ccLUT[color] = rFinal << 11 | gFinal << 6 | bFinal;
++	}
++}
++
++static void _loadColorCorrectionSettings(void) {
++	struct retro_variable var;
++	unsigned oldCcType = ccType;
++	ccType = 0;
++
++	var.key = "mgba_color_correction";
++	var.value = 0;
++
++	if (environCallback(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
++		if (strcmp(var.value, "GBA") == 0) {
++			ccType = 1;
++		} else if (strcmp(var.value, "GBC") == 0) {
++			ccType = 2;
++		} else if (strcmp(var.value, "Auto") == 0) {
++			ccType = 3;
++		}
++	}
++
++	if (ccType == 0) {
++		colorCorrectionEnabled = false;
++	} else if (ccType != oldCcType) {
++		_initColorCorrection();
++	}
++}
++
++/* Interframe blending */
++#define LCD_RESPONSE_TIME 0.333f
++/* > 'LCD Ghosting (Fast)' method does not
++ *   correctly interpret the set response time,
++ *   leading to an artificially subdued blur effect.
++ *   We have to compensate for this by increasing
++ *   the response time, hence this 'fake' value */
++#define LCD_RESPONSE_TIME_FAKE 0.5f
++
++enum frame_blend_method
++{
++   FRAME_BLEND_NONE = 0,
++   FRAME_BLEND_MIX,
++   FRAME_BLEND_MIX_SMART,
++   FRAME_BLEND_LCD_GHOSTING,
++   FRAME_BLEND_LCD_GHOSTING_FAST
++};
++
++static enum frame_blend_method frameBlendType = FRAME_BLEND_NONE;
++static bool frameBlendEnabled                 = false;
++static mColor* outputBufferPrev1              = NULL;
++static mColor* outputBufferPrev2              = NULL;
++static mColor* outputBufferPrev3              = NULL;
++static mColor* outputBufferPrev4              = NULL;
++static float* outputBufferAccR                = NULL;
++static float* outputBufferAccG                = NULL;
++static float* outputBufferAccB                = NULL;
++static float frameBlendResponse[4]            = {0.0f};
++static bool frameBlendResponseSet             = false;
++
++static bool _allocateOutputBufferPrev(mColor** buf) {
++	if (!*buf) {
++		*buf = malloc(VIDEO_BUFF_SIZE);
++		if (!*buf) {
++			return false;
++		}
++	}
++	memset(*buf, 0xFFFF, VIDEO_BUFF_SIZE);
++	return true;
++}
++
++static bool _allocateOutputBufferAcc(void) {
++	size_t i;
++	size_t buf_size = VIDEO_WIDTH_MAX * VIDEO_HEIGHT_MAX * sizeof(float);
++
++	if (!outputBufferAccR) {
++		outputBufferAccR = malloc(buf_size);
++		if (!outputBufferAccR) {
++			return false;
++		}
++	}
++
++	if (!outputBufferAccG) {
++		outputBufferAccG = malloc(buf_size);
++		if (!outputBufferAccG) {
++			return false;
++		}
++	}
++
++	if (!outputBufferAccB) {
++		outputBufferAccB = malloc(buf_size);
++		if (!outputBufferAccB) {
++			return false;
++		}
++	}
++
++	/* Cannot use memset() on arrays of floats... */
++	for (i = 0; i < (VIDEO_WIDTH_MAX * VIDEO_HEIGHT_MAX); i++) {
++		outputBufferAccR[i] = 1.0f;
++		outputBufferAccG[i] = 1.0f;
++		outputBufferAccB[i] = 1.0f;
++	}
++	return true;
++}
++
++static void _initFrameBlend(void) {
++
++	frameBlendEnabled = false;
++
++	/* Allocate interframe blending buffers, as required
++	 * NOTE: In all cases, any used buffers are 'reset'
++	 * (filled with 0xFF) to avoid drawing garbage on
++	 * the next frame */
++	switch (frameBlendType) {
++		case FRAME_BLEND_MIX:
++			/* Simple 50:50 blending requires a single buffer */
++			if (!_allocateOutputBufferPrev(&outputBufferPrev1)) {
++				return;
++			}
++			break;
++		case FRAME_BLEND_MIX_SMART:
++			/* Smart 50:50 blending requires three buffers */
++			if (!_allocateOutputBufferPrev(&outputBufferPrev1)) {
++				return;
++			}
++			if (!_allocateOutputBufferPrev(&outputBufferPrev2)) {
++				return;
++			}
++			if (!_allocateOutputBufferPrev(&outputBufferPrev3)) {
++				return;
++			}
++			break;
++		case FRAME_BLEND_LCD_GHOSTING:
++			/* 'Accurate' LCD ghosting requires four buffers */
++			if (!_allocateOutputBufferPrev(&outputBufferPrev1)) {
++				return;
++			}
++			if (!_allocateOutputBufferPrev(&outputBufferPrev2)) {
++				return;
++			}
++			if (!_allocateOutputBufferPrev(&outputBufferPrev3)) {
++				return;
++			}
++			if (!_allocateOutputBufferPrev(&outputBufferPrev4)) {
++				return;
++			}
++			break;
++		case FRAME_BLEND_LCD_GHOSTING_FAST:
++			/* 'Fast' LCD ghosting requires three (RGB)
++			 * 'accumulator' buffers */
++			if (!_allocateOutputBufferAcc()) {
++				return;
++			}
++			break;
++		case FRAME_BLEND_NONE:
++		default:
++			/* Error condition - cannot happen
++			 * > Just leave frameBlendEnabled set to false */
++			return;
++	}
++
++	/* Set LCD ghosting response time factors,
++	 * if required */
++	if ((frameBlendType == FRAME_BLEND_LCD_GHOSTING) &&
++	    !frameBlendResponseSet) {
++
++		/* For the default response time of 0.333,
++		 * only four previous samples are required
++		 * since the response factor for the fifth
++		 * is:
++		 *    pow(LCD_RESPONSE_TIME, 5.0f) -> 0.00409
++		 * ...which is less than half a percent, and
++		 * therefore irrelevant.
++		 * If the response time were significantly
++		 * increased, we may need to rethink this
++		 * (but more samples == greater performance
++		 * overheads) */
++		frameBlendResponse[0] = LCD_RESPONSE_TIME;
++		frameBlendResponse[1] = pow(LCD_RESPONSE_TIME, 2.0f);
++		frameBlendResponse[2] = pow(LCD_RESPONSE_TIME, 3.0f);
++		frameBlendResponse[3] = pow(LCD_RESPONSE_TIME, 4.0f);
++
++		frameBlendResponseSet = true;
++	}
++
++	/* If we get this far, then interframe blending is enabled... */
++	frameBlendEnabled = true;
++}
++
++static void _loadFrameBlendSettings(void) {
++
++	struct retro_variable var;
++	enum frame_blend_method oldFrameBlendType = frameBlendType;
++	frameBlendType = FRAME_BLEND_NONE;
++
++	var.key = "mgba_interframe_blending";
++	var.value = 0;
++
++	if (environCallback(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
++		if (strcmp(var.value, "mix") == 0) {
++			frameBlendType = FRAME_BLEND_MIX;
++		} else if (strcmp(var.value, "mix_smart") == 0) {
++			frameBlendType = FRAME_BLEND_MIX_SMART;
++		} else if (strcmp(var.value, "lcd_ghosting") == 0) {
++			frameBlendType = FRAME_BLEND_LCD_GHOSTING;
++		} else if (strcmp(var.value, "lcd_ghosting_fast") == 0) {
++			frameBlendType = FRAME_BLEND_LCD_GHOSTING_FAST;
++		}
++	}
++
++	if (frameBlendType == FRAME_BLEND_NONE) {
++		frameBlendEnabled = false;
++	} else if (frameBlendType != oldFrameBlendType) {
++		_initFrameBlend();
++	}
++}
++
++/* General post processing buffers/functions */
++static mColor* ppOutputBuffer = NULL;
++
++static void (*videoPostProcess)(unsigned width, unsigned height) = NULL;
++
++/* > Note: The individual post processing functions
++ *   are somewhat WET (Write Everything Twice), in that
++ *   we duplicate the entire nested for loop.
++ *   This code is performance-critical, so we want to
++ *   minimise logic in the inner loops where possible  */
++static void videoPostProcessCc(unsigned width, unsigned height) {
++
++	mColor *src = outputBuffer;
++	mColor *dst = ppOutputBuffer;
++	size_t x, y;
++
++	for (y = 0; y < height; y++) {
++		for (x = 0; x < width; x++) {
++			*(dst + x) = *(ccLUT + *(src + x));
++		}
++		src += VIDEO_WIDTH_MAX;
++		dst += VIDEO_WIDTH_MAX;
++	}
++}
++
++static void videoPostProcessMix(unsigned width, unsigned height) {
++
++	mColor *srcCurr = outputBuffer;
++	mColor *srcPrev = outputBufferPrev1;
++	mColor *dst     = ppOutputBuffer;
++	size_t x, y;
++
++	for (y = 0; y < height; y++) {
++		for (x = 0; x < width; x++) {
++
++			/* Get colours from current + previous frames */
++			mColor rgbCurr = *(srcCurr + x);
++			mColor rgbPrev = *(srcPrev + x);
++
++			/* Store colours for next frame */
++			*(srcPrev + x) = rgbCurr;
++
++			/* Mix colours
++			 * > "Mixing Packed RGB Pixels Efficiently"
++			 *   http://blargg.8bitalley.com/info/rgb_mixing.html */
++			mColor rgbMix  = (rgbCurr + rgbPrev + ((rgbCurr ^ rgbPrev) & 0x821)) >> 1;
++
++			/* Assign colours for current frame */
++			*(dst + x)      = colorCorrectionEnabled ?
++					*(ccLUT + rgbMix) : rgbMix;
++		}
++		srcCurr += VIDEO_WIDTH_MAX;
++		srcPrev += VIDEO_WIDTH_MAX;
++		dst     += VIDEO_WIDTH_MAX;
++	}
++}
++
++static void videoPostProcessMixSmart(unsigned width, unsigned height) {
++
++	mColor *srcCurr  = outputBuffer;
++	mColor *srcPrev1 = outputBufferPrev1;
++	mColor *srcPrev2 = outputBufferPrev2;
++	mColor *srcPrev3 = outputBufferPrev3;
++	mColor *dst      = ppOutputBuffer;
++	size_t x, y;
++
++	for (y = 0; y < height; y++) {
++		for (x = 0; x < width; x++) {
++
++			/* Get colours from current + previous frames */
++			mColor rgbCurr  = *(srcCurr + x);
++			mColor rgbPrev1 = *(srcPrev1 + x);
++			mColor rgbPrev2 = *(srcPrev2 + x);
++			mColor rgbPrev3 = *(srcPrev3 + x);
++
++			/* Store colours for next frame */
++			*(srcPrev1 + x) = rgbCurr;
++			*(srcPrev2 + x) = rgbPrev1;
++			*(srcPrev3 + x) = rgbPrev2;
++
++			/* Determine whether mixing is required
++			 * i.e. whether alternate frames have the same pixel colour,
++			 * but adjacent frames do not */
++			if (((rgbCurr == rgbPrev2) || (rgbPrev1 == rgbPrev3)) &&
++				 (rgbCurr != rgbPrev1) &&
++				 (rgbCurr != rgbPrev3) &&
++				 (rgbPrev1 != rgbPrev2)) {
++
++				/* Mix colours
++				 * > "Mixing Packed RGB Pixels Efficiently"
++				 *   http://blargg.8bitalley.com/info/rgb_mixing.html */
++				mColor rgbMix = (rgbCurr + rgbPrev1 + ((rgbCurr ^ rgbPrev1) & 0x821)) >> 1;
++
++				/* Assign colours for current frame */
++				*(dst + x) = colorCorrectionEnabled ?
++						*(ccLUT + rgbMix) : rgbMix;
++
++			} else {
++				/* Just use colours for current frame */
++				*(dst + x) = colorCorrectionEnabled ?
++						*(ccLUT + rgbCurr) :	rgbCurr;
++			}
++		}
++		srcCurr  += VIDEO_WIDTH_MAX;
++		srcPrev1 += VIDEO_WIDTH_MAX;
++		srcPrev2 += VIDEO_WIDTH_MAX;
++		srcPrev3 += VIDEO_WIDTH_MAX;
++		dst      += VIDEO_WIDTH_MAX;
++	}
++}
++
++static void videoPostProcessLcdGhost(unsigned width, unsigned height) {
++
++	mColor *srcCurr  = outputBuffer;
++	mColor *srcPrev1 = outputBufferPrev1;
++	mColor *srcPrev2 = outputBufferPrev2;
++	mColor *srcPrev3 = outputBufferPrev3;
++	mColor *srcPrev4 = outputBufferPrev4;
++	mColor *dst      = ppOutputBuffer;
++	float *response  = frameBlendResponse;
++	size_t x, y;
++
++	for (y = 0; y < height; y++) {
++		for (x = 0; x < width; x++) {
++
++			/* Get colours from current + previous frames */
++			mColor rgbCurr  = *(srcCurr + x);
++			mColor rgbPrev1 = *(srcPrev1 + x);
++			mColor rgbPrev2 = *(srcPrev2 + x);
++			mColor rgbPrev3 = *(srcPrev3 + x);
++			mColor rgbPrev4 = *(srcPrev4 + x);
++
++			/* Store colours for next frame */
++			*(srcPrev1 + x) = rgbCurr;
++			*(srcPrev2 + x) = rgbPrev1;
++			*(srcPrev3 + x) = rgbPrev2;
++			*(srcPrev4 + x) = rgbPrev3;
++
++			/* Unpack colours and convert to float */
++			float rCurr = (float)(rgbCurr >> 11 & 0x1F);
++			float gCurr = (float)(rgbCurr >>  6 & 0x1F);
++			float bCurr = (float)(rgbCurr       & 0x1F);
++
++			float rPrev1 = (float)(rgbPrev1 >> 11 & 0x1F);
++			float gPrev1 = (float)(rgbPrev1 >>  6 & 0x1F);
++			float bPrev1 = (float)(rgbPrev1       & 0x1F);
++
++			float rPrev2 = (float)(rgbPrev2 >> 11 & 0x1F);
++			float gPrev2 = (float)(rgbPrev2 >>  6 & 0x1F);
++			float bPrev2 = (float)(rgbPrev2       & 0x1F);
++
++			float rPrev3 = (float)(rgbPrev3 >> 11 & 0x1F);
++			float gPrev3 = (float)(rgbPrev3 >>  6 & 0x1F);
++			float bPrev3 = (float)(rgbPrev3       & 0x1F);
++
++			float rPrev4 = (float)(rgbPrev4 >> 11 & 0x1F);
++			float gPrev4 = (float)(rgbPrev4 >>  6 & 0x1F);
++			float bPrev4 = (float)(rgbPrev4       & 0x1F);
++
++			/* Mix colours for current frame and convert back to mColor
++			 * > Response time effect implemented via an exponential
++			 *   drop-off algorithm, taken from the 'Gameboy Classic Shader'
++			 *   by Harlequin:
++			 *      https://github.com/libretro/glsl-shaders/blob/master/handheld/shaders/gameboy/shader-files/gb-pass0.glsl */
++			rCurr += (rPrev1 - rCurr) * *response;
++			rCurr += (rPrev2 - rCurr) * *(response + 1);
++			rCurr += (rPrev3 - rCurr) * *(response + 2);
++			rCurr += (rPrev4 - rCurr) * *(response + 3);
++			mColor rMix = (mColor)(rCurr + 0.5f) & 0x1F;
++
++			gCurr += (gPrev1 - gCurr) * *response;
++			gCurr += (gPrev2 - gCurr) * *(response + 1);
++			gCurr += (gPrev3 - gCurr) * *(response + 2);
++			gCurr += (gPrev4 - gCurr) * *(response + 3);
++			mColor gMix = (mColor)(gCurr + 0.5f) & 0x1F;
++
++			bCurr += (bPrev1 - bCurr) * *response;
++			bCurr += (bPrev2 - bCurr) * *(response + 1);
++			bCurr += (bPrev3 - bCurr) * *(response + 2);
++			bCurr += (bPrev4 - bCurr) * *(response + 3);
++			mColor bMix = (mColor)(bCurr + 0.5f) & 0x1F;
++
++			/* Repack colours for current frame */
++			*(dst + x) = colorCorrectionEnabled ?
++					*(ccLUT + (rMix << 11 | gMix << 6 | bMix)) :
++							rMix << 11 | gMix << 6 | bMix;
++		}
++		srcCurr  += VIDEO_WIDTH_MAX;
++		srcPrev1 += VIDEO_WIDTH_MAX;
++		srcPrev2 += VIDEO_WIDTH_MAX;
++		srcPrev3 += VIDEO_WIDTH_MAX;
++		srcPrev4 += VIDEO_WIDTH_MAX;
++		dst      += VIDEO_WIDTH_MAX;
++	}
++}
++
++static void videoPostProcessLcdGhostFast(unsigned width, unsigned height) {
++
++	mColor *srcCurr = outputBuffer;
++	float *srcPrevR = outputBufferAccR;
++	float *srcPrevG = outputBufferAccG;
++	float *srcPrevB = outputBufferAccB;
++	mColor *dst     = ppOutputBuffer;
++	size_t x, y;
++
++	for (y = 0; y < height; y++) {
++		for (x = 0; x < width; x++) {
++
++			/* Get colours from current + previous frames */
++			mColor rgbCurr = *(srcCurr + x);
++			float rPrev    = *(srcPrevR + x);
++			float gPrev    = *(srcPrevG + x);
++			float bPrev    = *(srcPrevB + x);
++
++			/* Unpack current colours and convert to float */
++			float rCurr = (float)(rgbCurr >> 11 & 0x1F);
++			float gCurr = (float)(rgbCurr >>  6 & 0x1F);
++			float bCurr = (float)(rgbCurr       & 0x1F);
++
++			/* Mix colours for current frame */
++			float rMix = (rCurr * (1.0f - LCD_RESPONSE_TIME_FAKE)) + (LCD_RESPONSE_TIME_FAKE * rPrev);
++			float gMix = (gCurr * (1.0f - LCD_RESPONSE_TIME_FAKE)) + (LCD_RESPONSE_TIME_FAKE * gPrev);
++			float bMix = (bCurr * (1.0f - LCD_RESPONSE_TIME_FAKE)) + (LCD_RESPONSE_TIME_FAKE * bPrev);
++
++			/* Store colours for next frame */
++			*(srcPrevR + x) = rMix;
++			*(srcPrevG + x) = gMix;
++			*(srcPrevB + x) = bMix;
++
++			/* Convert and repack current frame colours */
++			mColor rgbMix =   ((mColor)(rMix + 0.5f) & 0x1F) << 11
++								  | ((mColor)(gMix + 0.5f) & 0x1F) << 6
++								  | ((mColor)(bMix + 0.5f) & 0x1F);
++
++			/* Assign colours for current frame */
++			*(dst + x) = colorCorrectionEnabled ?
++					*(ccLUT + rgbMix) : rgbMix;
++		}
++		srcCurr  += VIDEO_WIDTH_MAX;
++		srcPrevR += VIDEO_WIDTH_MAX;
++		srcPrevG += VIDEO_WIDTH_MAX;
++		srcPrevB += VIDEO_WIDTH_MAX;
++		dst      += VIDEO_WIDTH_MAX;
++	}
++}
++
++static void _initPostProcessing(void) {
++
++	/* Early return if all post processing elements
++	 * are disabled */
++	videoPostProcess = NULL;
++	if (!colorCorrectionEnabled && !frameBlendEnabled) {
++		return;
++	}
++
++	/* Allocate output buffer, if required */
++	if (!ppOutputBuffer) {
++		ppOutputBuffer = malloc(VIDEO_BUFF_SIZE);
++		if (!ppOutputBuffer) {
++			return;
++		}
++		memset(ppOutputBuffer, 0xFFFF, VIDEO_BUFF_SIZE);
++	}
++
++	/* Assign post processing function */
++	if (frameBlendEnabled) {
++		switch (frameBlendType) {
++			case FRAME_BLEND_MIX:
++				videoPostProcess = videoPostProcessMix;
++				return;
++			case FRAME_BLEND_MIX_SMART:
++				videoPostProcess = videoPostProcessMixSmart;
++				return;
++			case FRAME_BLEND_LCD_GHOSTING:
++				videoPostProcess = videoPostProcessLcdGhost;
++				return;
++			case FRAME_BLEND_LCD_GHOSTING_FAST:
++				videoPostProcess = videoPostProcessLcdGhostFast;
++				return;
++			case FRAME_BLEND_NONE:
++			default:
++				/* Cannot happen */
++				videoPostProcess = colorCorrectionEnabled ?
++						videoPostProcessCc : NULL;
++				return;
++		}
++	} else if (colorCorrectionEnabled) {
++		videoPostProcess = videoPostProcessCc;
++	}
++}
++
++static void _loadPostProcessingSettings(void) {
++
++	/* Load settings and initialise individual
++	 * post processing elements */
++	_loadColorCorrectionSettings();
++	_loadFrameBlendSettings();
++
++	/* Initialise post processing buffers/functions
++	 * based on configured options */
++	_initPostProcessing();
++}
++
++static void _deinitPostProcessing(void) {
++
++	ccType                 = 0;
++	frameBlendType         = FRAME_BLEND_NONE;
++	colorCorrectionEnabled = false;
++	frameBlendEnabled      = false;
++	videoPostProcess       = NULL;
++
++	/* Free all allocated buffers */
++	if (ppOutputBuffer) {
++		free(ppOutputBuffer);
++		ppOutputBuffer = NULL;
++	}
++
++	/* > Colour correction */
++	if (ccLUT) {
++		free(ccLUT);
++		ccLUT = NULL;
++	}
++
++	/* > Interframe blending */
++	if (outputBufferPrev1) {
++		free(outputBufferPrev1);
++		outputBufferPrev1 = NULL;
++	}
++
++	if (outputBufferPrev2) {
++		free(outputBufferPrev2);
++		outputBufferPrev2 = NULL;
++	}
++
++	if (outputBufferPrev3) {
++		free(outputBufferPrev3);
++		outputBufferPrev3 = NULL;
++	}
++
++	if (outputBufferPrev4) {
++		free(outputBufferPrev4);
++		outputBufferPrev4 = NULL;
++	}
++
++	if (outputBufferAccR) {
++		free(outputBufferAccR);
++		outputBufferAccR = NULL;
++	}
++
++	if (outputBufferAccG) {
++		free(outputBufferAccG);
++		outputBufferAccG = NULL;
++	}
++
++	if (outputBufferAccB) {
++		free(outputBufferAccB);
++		outputBufferAccB = NULL;
++	}
++}
++#endif
 diff --git a/src/util/audio-buffer.c b/src/util/audio-buffer.c
 index ec10a2e5d..9b4734393 100644
 --- a/src/util/audio-buffer.c
@@ -11229,12 +12348,91 @@ index 000000000..771c5fc21
 +same 03C683C 18 928A0FFC sSandstormSpriteTemplate
 +same 03C6854 8 E7DC989E sSandstormSpriteSheet
 +free 0B30000 1C58
+diff --git a/src/youdian/scenes.h b/src/youdian/scenes.h
+new file mode 100644
+index 000000000..f8772c36b
+--- /dev/null
++++ b/src/youdian/scenes.h
+@@ -0,0 +1,73 @@
++/* Scenes of the games drawn from VRAM's own 512-pixel maps (wide.c, vramMaps), by their 512-wide layers' BGCNT. From
++ * playing each by itself (12-24) and looking. PAGE: a menu 240 pixels wide with other pictures beside it. WHOLE_MAP: the
++ * level is just as wide as the map, so the camera never goes past 272. FROM_256: it begins at the map's middle and is 376 wide. STILL_PAGE:
++ * a menu set up as the level is: one while it stands at 0. A larger kind: the column of tiles the level ends at. */
++enum { PAGE = 1, WHOLE_MAP = 2, FROM_256 = 3, STILL_PAGE = 4 };
++static const struct { char code[4]; uint32_t scene; uint8_t kind; } SCENES[] = {
++	{ "A2J", 0x825e03b2, PAGE },
++	{ "AEW", 0x825e03b2, PAGE },
++	{ "A3E", 0x7c863bbb, PAGE },
++	{ "A3E", 0x00004204, PAGE },
++	{ "A3W", 0x7c863bbb, PAGE },
++	{ "A3W", 0x00004204, PAGE },
++	{ "A4R", 0x345bfcef, PAGE },
++	{ "A4R", 0x816adefb, PAGE },
++	{ "A4R", 0x9365dcb5, PAGE },
++	{ "A4R", 0xa7609647, PAGE },
++	{ "A4R", 0xf67736b5, PAGE },
++	{ "A7K", 0x27fc4a9e, PAGE },
++	{ "A7K", 0x93e013b2, PAGE },
++	{ "A7K", 0x97cfa158, PAGE },
++	{ "A8P", 0x75870583, PAGE },
++	{ "A8P", 0x0000410c, PAGE },
++	{ "A8P", 0x00004206, PAGE },
++	{ "A8P", 0x0000420a, PAGE },
++	{ "AA2", 0x00005402, PAGE },
++	{ "AA2", 0x00005c8c, PAGE },
++	{ "AA2", 0x31c99992, PAGE },
++	{ "AAL", 0x75870583, WHOLE_MAP },
++	{ "AAT", 0x90d77f8e, WHOLE_MAP },
++	{ "AB9", 0xb326ef0b, WHOLE_MAP },
++	{ "AC9", 0x00005e88, PAGE },
++	{ "AC9", 0xb4034a54, WHOLE_MAP },
++	{ "AGX", 0x00005c0d, PAGE },
++	{ "AGX", 0x0000400d, 48 },
++	{ "AKO", 0x0000400d, 60 },
++	{ "AKO", 0xc3ed76ff, PAGE },
++	{ "AKO", 0x0000400c, PAGE },
++	{ "AKO", 0x07d2ea9b, PAGE },
++	{ "AKO", 0x845f853a, PAGE },
++	{ "AMA", 0x00005b02, PAGE },
++	{ "AMA", 0x00005e01, WHOLE_MAP },
++	{ "AMT", 0x0000dc08, PAGE },
++	{ "AMT", 0xd4548a0f, WHOLE_MAP },
++	{ "AMT", 0xab2f18e6, FROM_256 },
++	{ "APW", 0x5079a1b9, WHOLE_MAP },
++	{ "AY2", 0xf2463192, PAGE },
++	{ "AY2", 0x41db9da7, PAGE },
++	{ "AYB", 0x87a1ed67, WHOLE_MAP },
++	{ "AZL", 0x9c606fe6, PAGE },
++	{ "AZR", 0x0000dc81, PAGE },
++	{ "AZR", 0x9660b70e, PAGE },
++	{ "BB7", 0x4354c65f, WHOLE_MAP },
++	{ "BIJ", 0x00004005, WHOLE_MAP },
++	{ "BJC", 0x00005c05, STILL_PAGE },
++	{ "BK4", 0x00005d02, PAGE },
++	{ "BK4", 0x00007b08, PAGE },
++	{ "BK4", 0x00007c04, PAGE },
++	{ "BM3", 0x00005809, PAGE },
++	{ "BM3", 0x00005a02, PAGE },
++	{ "BM3", 0x00005e08, PAGE },
++	{ "BM3", 0x0c9ee797, PAGE },
++	{ "BM3", 0xaf12f9e6, PAGE },
++	{ "BM3", 0xaf1ac3ae, PAGE },
++	{ "BMQ", 0x00005809, PAGE },
++	{ "BMQ", 0x00005e08, PAGE },
++	{ "BMQ", 0x0c9ee797, PAGE },
++	{ "BMQ", 0xab3cb37b, PAGE },
++	{ "BMQ", 0xaf12f9e6, PAGE },
++	{ "BMQ", 0xaf1ac3ae, PAGE },
++	{ "BMX", 0x0000dc08, PAGE },
++	{ "BW2", 0x00005e88, PAGE },
++	{ "BW2", 0xb4034a54, WHOLE_MAP },
++};
 diff --git a/src/youdian/wide.c b/src/youdian/wide.c
 new file mode 100644
-index 000000000..47b592c86
+index 000000000..58f106e4f
 --- /dev/null
 +++ b/src/youdian/wide.c
-@@ -0,0 +1,1338 @@
+@@ -0,0 +1,2020 @@
 +/* 游典: GBA games in widescreen.
 + *
 + * The renderer (gba/renderers/video-software.c) draws gba.wideExtra more columns on each side of a frame that
@@ -11247,6 +12445,7 @@ index 000000000..47b592c86
 + *    margin against what is there once the camera arrives. */
 +#include "wide.h"
 +#include "patches.h"
++#include "scenes.h"
 +
 +#include <mgba/internal/gba/gba.h>
 +#include <mgba/internal/gba/renderers/common.h>
@@ -11354,8 +12553,21 @@ index 000000000..47b592c86
 +
 +#define SLICE 0x40000
 +
++#ifdef YDWIDE_DEBUG /* (the tests': why a frame isn't wide) */
++char ydWideWhy[256];
++#define WHY(...) snprintf(ydWideWhy + strlen(ydWideWhy), sizeof(ydWideWhy) - strlen(ydWideWhy), __VA_ARGS__)
++#else
++#define WHY(...)
++#endif
++
 +static uint16_t exeTile(const struct GBA* gba, int n, int x, int y);
 +static bool exeRoom(int n);
++static bool exeInside(int n, int x, int y);
++
++/* where tile row y of a map begins, 256 pixels wide: one of 512 lines has its other half in the next screen */
++static int rowAt(const struct GBAVideoSoftwareBackground* bg, int y) {
++	return (y & 31) * 32 + ((bg->size & 2) && (y & 32) ? 0x400 : 0);
++}
 +
 +/* how many entries on the screen are the map's; 0 once it can't be [need] */
 +static int rowsSame(const struct GBAVideoSoftwareRenderer* renderer, int n, int need) {
@@ -11363,11 +12575,25 @@ index 000000000..47b592c86
 +	const int left = (int16_t) bg->fullX >> 3, top = (int16_t) bg->fullY >> 3;
 +	const uint16_t* vram = &renderer->d.vram[bg->screenBase >> 1];
 +	int same = 0, x, y;
++	if (exeRoom(n)) {
++		/* only what is in the room says anything: at its corner most of the screen is past its edges, where VRAM has what
++		 * was there before */
++		int inside = 0;
++		for (y = top; y < top + 20; ++y) {
++			for (x = left + 1; x < left + 30; ++x) {
++				if (exeInside(n, x, y)) {
++					++inside;
++					same += exeTile(board, n, x, y) == vram[rowAt(bg, y) + (x & 31)];
++				}
++			}
++		}
++		return inside >= 60 ? same * 580 / inside : 0;
++	}
 +	for (y = top; y < top + 20; ++y) {
 +		for (x = left + 1; x < left + 30; ++x) {
 +			const uint32_t i = rows[n].at + y * rows[n].stride + x;
-+			const uint16_t entry = exeRoom(n) ? exeTile(board, n, x, y) : i < rows[n].size ? rows[n].map[i] : 0;
-+			same += entry == vram[(y & 31) * 32 + (x & 31)];
++			const uint16_t entry = i < rows[n].size ? rows[n].map[i] : 0;
++			same += entry == vram[rowAt(bg, y) + (x & 31)];
 +		}
 +		if (same + (top + 19 - y) * 29 < need) {
 +			return 0;
@@ -11481,8 +12707,8 @@ index 000000000..47b592c86
 +	for (y = 0; y < 19; ++y) {
 +		int changes = 0;
 +		for (x = 1; x < 28; ++x) {
-+			changes += vram[((top + y) & 31) * 32 + ((left + x) & 31)] != vram[((top + y) & 31) * 32 + ((left + x - 1) & 31)];
-+			changes += vram[((top + y + 1) & 31) * 32 + ((left + x) & 31)] != vram[((top + y + 1) & 31) * 32 + ((left + x - 1) & 31)];
++			changes += vram[rowAt(bg, top + y) + ((left + x) & 31)] != vram[rowAt(bg, top + y) + ((left + x - 1) & 31)];
++			changes += vram[rowAt(bg, top + y + 1) + ((left + x) & 31)] != vram[rowAt(bg, top + y + 1) + ((left + x - 1) & 31)];
 +		}
 +		if (changes > best) {
 +			best = changes;
@@ -11494,7 +12720,7 @@ index 000000000..47b592c86
 +	}
 +	for (y = 0; y < 2; ++y) {
 +		for (x = 0; x < 28; ++x) {
-+			line[y][x] = vram[((row + y) & 31) * 32 + ((left + x) & 31)];
++			line[y][x] = vram[rowAt(bg, row + y) + ((left + x) & 31)];
 +		}
 +	}
 +	const bool often = all || !(rows[n].wait & 3);
@@ -11532,13 +12758,26 @@ index 000000000..47b592c86
 +
 +static void rowsLook(const struct GBA* gba, const struct GBAVideoSoftwareRenderer* renderer, int n) {
 +	const int left = (int16_t) renderer->bg[n].fullX >> 3;
++	const int fromBefore = rows[n].from, strideBefore = rows[n].stride;
++	const uint32_t startBefore = rows[n].start;
 +	rowsFollow(gba, renderer, n);
 +	rows[n].from = 0;
 +	if (rows[n].stride && rows[n].start != ~0U) {
 +		const int in = (int) (rows[n].at + ((int16_t) renderer->bg[n].fullY >> 3) * rows[n].stride + left - rows[n].start) % rows[n].stride;
-+		rows[n].from = left - (in < 0 ? in + rows[n].stride : in);
++		const int stride = rows[n].stride, from = left - (in < 0 ? in + stride : in);
++		/* (the screen's left column is in this row of the map, or before it: past the room's left edge, it is the end of the
++		 * row above. The room stays where it was; one just found is where more of it is on the screen) */
++		if (startBefore == rows[n].start && strideBefore == stride && !((from - fromBefore) % stride) && fromBefore < left + 30 && fromBefore + stride > left) {
++			rows[n].from = fromBefore;
++		} else {
++			const int here = from + stride - left < 30 ? from + stride - left : 30;
++			const int next = left + 30 - from - stride < stride ? left + 30 - from - stride : stride;
++			rows[n].from = next > here ? from + stride : from;
++		}
 +	}
 +}
++
++static int nothing(const struct GBAVideoSoftwareRenderer* renderer, int n);
 +
 +static uint16_t rowsTile(const struct GBA* gba, int n, int x, int y) {
 +	int c = x - rows[n].from;
@@ -11546,6 +12785,12 @@ index 000000000..47b592c86
 +	if (rows[n].stride && (game->must & WHOLE)) {
 +		/* past the level's end: its last columns mirrored */
 +		if (c < 0 || c >= rows[n].stride) {
++			if (!memcmp(game->code, "A6O", 3)) { /* (a battlefield standing in the sky: nothing, not a piece of it again) */
++				const int none = nothing((const struct GBAVideoSoftwareRenderer*) gba->video.renderer, n);
++				if (none >= 0) {
++					return none;
++				}
++			}
 +			c = c < 0 ? -1 - c : 2 * rows[n].stride - 1 - c;
 +			flip = 0x400;
 +		}
@@ -11564,13 +12809,32 @@ index 000000000..47b592c86
 +	return game->start == EXE && rows[n].start != ~0U && rows[n].stride;
 +}
 +
++/* The later ones' tiles come after two words, the room's width and height in the first: taken for tiles, each row began
++ * with the end of the one above. */
++static void exeSkip(int n) {
++	if (exeRoom(n) && rows[n].start + 2 < rows[n].size && (rows[n].map[rows[n].start] & 0xFF) == rows[n].stride && rows[n].map[rows[n].start + 1] < 4) {
++		rows[n].start += 2;
++		rows[n].from += 2;
++	}
++}
++
 +static void exeLook(const struct GBA* gba, const struct GBAVideoSoftwareRenderer* renderer, int n) {
++	static bool headed;
++	if (n == 1 && headed && exeRoom(1) && (rows[1].map[rows[1].start - 2] & 0xFF) != rows[1].stride) {
++		rows[1].stride = rows[2].stride = 0; /* another room where that one was */
++		rows[1].start = rows[2].start = ~0U;
++	}
 +	const uint32_t before = rows[1].at;
 +	const int stride = rows[1].stride;
 +	rowsLook(gba, renderer, n);
++	exeSkip(n);
 +	if (n == 1) {
 +		if (!rows[1].stride || rows[1].stride != stride || rows[1].at != before) { /* another room */
 +			exeHeight = 0;
++		}
++		headed = exeRoom(1) && rows[1].start >= 2 && (rows[1].map[rows[1].start - 2] & 0xFF) == rows[1].stride && rows[1].map[rows[1].start - 1] < 4;
++		if (!exeHeight && headed) {
++			exeHeight = rows[1].map[rows[1].start - 2] >> 8; /* (exeSkip's two words) */
 +		}
 +		return;
 +	}
@@ -11594,10 +12858,22 @@ index 000000000..47b592c86
 +	rows[n].stride = 0;
 +}
 +
++static bool exeInside(int n, int x, int y) {
++	const int c = x - rows[n].from;
++	if (c < 0 || c >= rows[n].stride) {
++		return false;
++	}
++	if (exeHeight) {
++		const int row = (int) (rows[n].at + y * rows[n].stride + rows[n].from - rows[n].start) / rows[n].stride - (n - 1) * exeHeight;
++		return row >= 0 && row < exeHeight;
++	}
++	return true;
++}
++
 +static uint16_t exeTile(const struct GBA* gba, int n, int x, int y) {
 +	if (exeHeight && rows[n].stride && rows[n].start != ~0U) {
 +		const int row = (int) (rows[n].at + y * rows[n].stride + rows[n].from - rows[n].start) / rows[n].stride - (n - 1) * exeHeight;
-+		if (row < 0 || row >= exeHeight) {
++		if (row < 0 || row >= exeHeight || x < rows[n].from || x >= rows[n].from + rows[n].stride) {
 +			return 0;
 +		}
 +	}
@@ -11672,14 +12948,14 @@ index 000000000..47b592c86
 +	memset(many, 0, sizeof(many));
 +	for (y = 0; y < 20; ++y) {
 +		for (x = 1; x < 30; ++x) {
-+			++many[vram[((top + y) & 31) * 32 + ((left + x) & 31)] & 0x3FF];
++			++many[vram[rowAt(bg, top + y) + ((left + x) & 31)] & 0x3FF];
 +		}
 +	}
 +	marks->count = 0;
 +	for (most = 1; most <= 16 && marks->count < 24; most *= 2) {
 +		for (y = 0; y < 20; ++y) {
 +			for (x = 1; x < 30 && marks->count < 24; ++x) {
-+				const uint16_t entry = vram[((top + y) & 31) * 32 + ((left + x) & 31)];
++				const uint16_t entry = vram[rowAt(bg, top + y) + ((left + x) & 31)];
 +				if (many[entry & 0x3FF] <= most && many[entry & 0x3FF] > most / 2 && (x * 7 + y * 3) % 5 < 2) {
 +					marks->x[marks->count] = x;
 +					marks->y[marks->count] = y;
@@ -11720,6 +12996,12 @@ index 000000000..47b592c86
 +			sonicMarks(renderer, b, &marks[b]);
 +			used[b] = marks[b].count >= 12;
 +		}
++	}
++	if (actOf[1] >= 0 && actAt >= 0 && !used[1] && !used[2]) {
++		/* high in the sky, next to nothing to tell the act by: the same act, where the camera is (maps() compares it) */
++		actX = ram[actAt] >> 3;
++		actY = ram[actAt + 1] >> 3;
++		return;
 +	}
 +	/* where it was, or a few tiles on */
 +	if (actOf[1] >= 0 && (used[1] || used[2])) {
@@ -11865,7 +13147,7 @@ index 000000000..47b592c86
 +			uint32_t i;
 +			int k, changes = 0, places = 0;
 +			for (k = 0; k < 16; ++k) {
-+				block[k] = vram[((by * 4 + (k >> 2)) & 31) * 32 + ((bx * 4 + (k & 3)) & 31)];
++				block[k] = vram[rowAt(bg, by * 4 + (k >> 2)) + ((bx * 4 + (k & 3)) & 31)];
 +				changes += k && block[k] != block[k - 1];
 +			}
 +			if (bx < 0 || by < 0 || changes < 6) {
@@ -12153,6 +13435,328 @@ index 000000000..47b592c86
 +
 +static void maps(struct GBAVideoSoftwareRenderer* renderer);
 +
++/* The games whose sides are in VRAM: 512-pixel maps. Past a level's end such a map goes round to its other end, and beside a
++ * menu it has whatever else was put there: at an end the level's own edge is carried on (mirrored), a menu isn't wide.
++ * Where the camera is comes from the scroll, followed from where it was as the scene began. */
++static struct Camera {
++	bool on, passedRight;
++	uint16_t cnt;
++	int raw, at, moved, began, least, still; /* (least: the furthest left it has been; still: frames without a move) */
++} camera[4];
++
++/* the column where the levels of a game begin: most at 0 */
++static int origin(void) {
++	static const struct { char code[4]; uint16_t at; } FROM[] = { { "BM3", 264 }, { "BMQ", 264 }, { "AMT", 32 }, { "BMX", 32 }, { "A7K", 8 }, { "BC6", 8 }, { "B9B", 8 }, { "B9C", 8 }, { "BJC", 8 } };
++	size_t i;
++	for (i = 0; i < sizeof(FROM) / sizeof(*FROM); ++i) {
++		if (!memcmp(game->code, FROM[i].code, 3)) {
++			return FROM[i].at;
++		}
++	}
++	return 0;
++}
++
++static uint16_t vramEntry(const struct GBAVideoSoftwareRenderer* renderer, int n, int x, int y) {
++	const struct GBAVideoSoftwareBackground* bg = &renderer->bg[n];
++	const int below = (bg->size & 2) && (y & 32) ? (bg->size & 1 ? 0x800 : 0x400) : 0;
++	x &= bg->size & 1 ? 63 : 31;
++	return renderer->d.vram[((bg->screenBase >> 1) + below + ((x & 32) << 5) + (y & 31) * 32 + (x & 31)) & 0x7FFF];
++}
++
++/* A menu's page, 240 pixels wide: the two columns past its right edge are one thing from top to bottom on every such
++ * layer, its own last ones aren't. */
++static bool pageLike(const struct GBAVideoSoftwareRenderer* renderer) {
++	static bool before;
++	bool some = false;
++	int n, x, y;
++	for (n = 0; n < 4; ++n) {
++		const struct GBAVideoSoftwareBackground* bg = &renderer->bg[n];
++		if (!(renderer->dispcnt & (0x100 << n)) || (game->never & (1 << n)) || !(bg->size & 1)) {
++			continue;
++		}
++		if ((bg->x & 511) > 1) {
++			return before = false;
++		}
++		const int top = bg->y >> 3;
++		bool plain = true, inside = true;
++		for (y = 1; y < 20; ++y) {
++			for (x = 30; x < 32; ++x) {
++				plain = plain && vramEntry(renderer, n, x, top + y) == vramEntry(renderer, n, 30, top);
++			}
++			for (x = 27; x < 30; ++x) {
++				inside = inside && vramEntry(renderer, n, x, top + y) == vramEntry(renderer, n, 27, top);
++			}
++		}
++		if (!plain) {
++			return before = false;
++		}
++		some = some || !inside;
++	}
++	/* (nothing on it yet, or no more: as it was) */
++	return before = some || before;
++}
++
++static bool emptyTile(const struct GBAVideoSoftwareRenderer* renderer, int n, uint16_t entry) {
++	const struct GBAVideoSoftwareBackground* bg = &renderer->bg[n];
++	const uint32_t size = bg->multipalette ? 64 : 32;
++	const uint32_t at = (bg->charBase + (entry & 0x3FF) * size) & 0xFFFF;
++	uint32_t i;
++	for (i = 0; i < size; i += 2) {
++		if (renderer->d.vram[((at + i) >> 1) & 0x7FFF]) {
++			return false;
++		}
++	}
++	return true;
++}
++
++/* Hearts, a score, words: a layer that stands at 0 and is mostly empty, its lower corner too (a level has its ground
++ * there). It ends with its screen: where an empty tile of it is (y * 32 + x), or -1 for a layer that isn't one. */
++static int wordsOnly(const struct GBAVideoSoftwareRenderer* renderer, int n) {
++	const struct GBAVideoSoftwareBackground* bg = &renderer->bg[n];
++	const int top = bg->y >> 3;
++	int x, y, empty = 0, one = -1, first = 0;
++	if (bg->x & 511) {
++		return -1;
++	}
++	for (y = 0; y < 20; ++y) {
++		for (x = 0; x < 30; ++x) {
++			const bool none = emptyTile(renderer, n, vramEntry(renderer, n, x, top + y));
++			if (!none && y >= 17 && x < 2 && (bg->size & 1)) {
++				return -1;
++			}
++			first += !none && !x;
++			if (none) {
++				++empty;
++				one = ((top + y) & 63) * 32 + x;
++			}
++		}
++	}
++	/* (something that goes on down its first column is a wall) */
++	return empty > (bg->size & 1 ? 360 : 200) && first < (bg->size & 1 ? 6 : 12) ? one : -1;
++}
++
++/* Some draw their level only a column or two past the screen: the next is what was there before. The last one drawn, from
++ * the screen's first; 0 for all that need nothing of it. */
++static int drawnTo(void) {
++	static const struct { char code[4]; uint8_t to; } LATE[] = { { "AVY", 31 }, { "BC6", 31 }, { "AMA", 32 } };
++	size_t i;
++	for (i = 0; i < sizeof(LATE) / sizeof(*LATE); ++i) {
++		if (!memcmp(game->code, LATE[i].code, 3)) {
++			return LATE[i].to;
++		}
++	}
++	return 0;
++}
++
++static void blankBeside(struct GBAVideoSoftwareRenderer* renderer, int n, int blank) {
++	uint16_t* map = n ? renderer->d.wideMaps[n - 1] : renderer->d.wideMap0;
++	const int top = renderer->bg[n].y >> 3;
++	bool changed = false;
++	int x, y;
++	for (y = top; y < top + 32; ++y) {
++		for (x = 0; x < 64; ++x) {
++			const uint16_t entry = x < 30 ? vramEntry(renderer, n, x, y) : vramEntry(renderer, n, blank & 31, blank >> 5);
++			uint16_t* to = &map[((x & 32) << 5) + (y & 31) * 32 + (x & 31)];
++			changed = changed || *to != entry;
++			*to = entry;
++		}
++	}
++	if (changed) {
++		memset(renderer->scanlineDirty, 0xFF, sizeof(renderer->scanlineDirty));
++	}
++}
++
++/* A room 256 wide, in the map's first half only: the backmost layer's other half is one thing all over, that isn't on the
++ * screen. (Beside it, on the others, is what an earlier room left.) */
++static bool halfWide(const struct GBAVideoSoftwareRenderer* renderer) {
++	int n, x, y, back = -1;
++	for (n = 0; n < 4; ++n) {
++		if (camera[n].on && (back < 0 || renderer->bg[n].priority >= renderer->bg[back].priority)) {
++			back = n;
++		}
++	}
++	if (back < 0 || camera[back].at < 0 || camera[back].at > 16) {
++		return false;
++	}
++	const int top = renderer->bg[back].y >> 3;
++	const uint16_t other = vramEntry(renderer, back, 32, top);
++	for (y = top; y < top + 21; ++y) {
++		for (x = 0; x < 64; ++x) {
++			if ((vramEntry(renderer, back, x, y) == other) != (x >= 32)) {
++				return false;
++			}
++		}
++	}
++	return true;
++}
++
++/* Whether what is past a standing screen's right edge is one tile all the way down that is nowhere on it. */
++static bool fillerBeside(const struct GBAVideoSoftwareRenderer* renderer, int n) {
++	const int top = renderer->bg[n].y >> 3;
++	const uint16_t filler = vramEntry(renderer, n, 30, top);
++	int x, y;
++	if ((renderer->bg[n].x & 511) || emptyTile(renderer, n, filler)) {
++		return false;
++	}
++	for (y = top; y < top + 20; ++y) {
++		for (x = 0; x < 32; ++x) {
++			if ((vramEntry(renderer, n, x, y) == filler) != (x >= 30)) {
++				return false;
++			}
++		}
++	}
++	return true;
++}
++
++static void vramMaps(struct GBAVideoSoftwareRenderer* renderer) {
++	const int mode = renderer->dispcnt & 7;
++	uint32_t place = 0, kind = 0;
++	unsigned from = 0;
++	bool moved = false, wide = false;
++	int n, x, y;
++	size_t i;
++	GBAVideoWideStill = 0;
++	renderer->plainMiddle = true;
++	const unsigned split = renderer->midFrame;
++	renderer->midFrame = 0;
++#ifdef YDWIDE_DEBUG
++	ydWideWhy[0] = 0;
++#endif
++	if ((renderer->dispcnt & 0x80) || mode > 1) {
++		memset(camera, 0, sizeof(camera));
++		return;
++	}
++	for (n = 0; n < 4; ++n) {
++		const struct GBAVideoSoftwareBackground* bg = &renderer->bg[n];
++		struct Camera* c = &camera[n];
++		if (!(renderer->dispcnt & (0x100 << n)) || (mode == 1 && n > 1) || !(bg->size & 1)) {
++			c->on = false;
++			continue;
++		}
++		const uint16_t cnt = board->memory.io[GBA_REG(BG0CNT) + n] & 0xFF8C;
++		const int raw = (int16_t) bg->fullX;
++		const int by = ((raw - c->raw + 256) & 511) - 256;
++		place = place * 0x1F1F1 + (cnt | 1 << n);
++		if (!c->on || c->cnt != cnt || abs(by) > 24) {
++			memset(c, 0, sizeof(*c));
++			c->on = true;
++			c->cnt = cnt;
++			c->at = c->began = c->least = raw;
++		} else {
++			c->at += by;
++			c->moved += abs(by);
++			c->still = by ? 0 : c->still + 1;
++		}
++		c->raw = raw;
++		c->least = c->at < c->least ? c->at : c->least;
++		if (!(game->never & (1 << n))) {
++			wide = true;
++			moved = moved || c->moved >= 8;
++		}
++	}
++	if (!wide) {
++		return;
++	}
++	for (i = 0; i < sizeof(SCENES) / sizeof(*SCENES); ++i) {
++		if (SCENES[i].scene == place && !memcmp(SCENES[i].code, game->code, 3)) {
++			kind = SCENES[i].kind;
++		}
++	}
++	/* (asked anew until something moves: a page may be put up a piece at a time) */
++	for (n = 0; n < 4; ++n) {
++		camera[n].passedRight = camera[n].passedRight || camera[n].at > (kind == FROM_256 ? 632 : kind > STILL_PAGE ? kind * 8 : 512) - 240;
++	}
++	bool stands = kind == STILL_PAGE;
++	for (n = 0; n < 4 && stands; ++n) {
++		stands = !camera[n].on || (game->never & (1 << n)) || ((camera[n].raw & 511) <= 8 && (camera[n].moved < 8 || camera[n].still > 30));
++	}
++	const bool page = stands || (!moved && pageLike(renderer));
++	if (page || kind == PAGE) {
++		WHY(" page%d kind%u %08x", page, kind, place);
++		return;
++	}
++	const bool half = halfWide(renderer);
++	for (n = 0; n < 4; ++n) {
++		const struct GBAVideoSoftwareBackground* bg = &renderer->bg[n];
++		const struct Camera* c = &camera[n];
++		if (split & (0x11 << n)) {
++			continue;
++		}
++		if (!c->on && (renderer->dispcnt & (0x100 << n)) && (mode == 0 || n < 2) && !(bg->size & 1)) {
++			/* 256 wide, in front of all the level's: words. They would begin again beside themselves */
++			bool front = true;
++			for (x = 0; x < 4; ++x) {
++				front = front && (!camera[x].on || bg->priority * 4 + n < renderer->bg[x].priority * 4 + x);
++			}
++			const int words = front ? wordsOnly(renderer, n) : -1;
++			if (words >= 0) {
++				blankBeside(renderer, n, words);
++				from |= 1 << n;
++			}
++			continue;
++		}
++		if (!c->on || (game->never & (1 << n))) {
++			continue;
++		}
++		/* (a level that begins in the map's second half: only if the scene began there, or it is a place on the way) */
++		const int other = kind == FROM_256 || c->began == 256 ? 256 : origin();
++		const int begins = c->least >= other && (other < 256 || kind == FROM_256 || c->began < other + 22) ? other : 0;
++		const bool atLeft = c->least >= begins && c->at < begins + 22;
++		const int words = c->moved ? -1 : wordsOnly(renderer, n);
++		const bool filler = !c->moved && fillerBeside(renderer, n);
++		const int ends = filler ? 240 : half ? 256 : kind == WHOLE_MAP ? 512 : kind == FROM_256 ? 632 : kind > STILL_PAGE ? kind * 8 : 0; /* (the column of pixels the level ends at) */
++		const bool atRight = ends && (filler || half ? c->at <= 16 : !c->passedRight) && c->at > ends - 240 - 22;
++		if (words >= 0) {
++			blankBeside(renderer, n, words);
++			from |= 1 << n;
++			continue;
++		}
++		const int past = drawnTo();
++		const bool late = past != 0;
++		const int known = (bg->x >> 3) + past;
++		if (!atLeft && !atRight && !late) {
++			continue;
++		}
++		uint16_t* map = n ? renderer->d.wideMaps[n - 1] : renderer->d.wideMap0;
++		const int top = bg->y >> 3, first = begins >> 3;
++		bool changed = false;
++		for (y = top; y < top + 32; ++y) {
++			for (x = 0; x < 64; ++x) {
++				int in = x;
++				uint16_t flip = 0;
++				if (atLeft && ((first - 1 - x) & 63) < 4) { /* (what is before the level) */
++					in = first + ((first - 1 - x) & 63);
++					flip = 0x400;
++				} else if (atRight && ((x - ends / 8) & 63) < 4) {
++					in = ends / 8 - 1 - ((x - ends / 8) & 63);
++					flip = 0x400;
++				}
++				if (late && !atRight && ((x - known - 1) & 63) < 2) {
++					in = known - ((x - known - 1) & 63);
++					flip = 0x400;
++				}
++				const uint16_t entry = vramEntry(renderer, n, in, y) ^ flip;
++				uint16_t* to = &map[((x & 32) << 5) + (y & 31) * 32 + (x & 31)];
++				if (*to != entry) {
++					*to = entry;
++					changed = true;
++				}
++			}
++		}
++		if (changed) {
++			memset(renderer->scanlineDirty, 0xFF, sizeof(renderer->scanlineDirty));
++		}
++		from |= 1 << n;
++	}
++	if (from) {
++		renderer->wideMapLatch = from;
++		renderer->wideMapLatchFrames = 1;
++	}
++	WHY(" ok %08x", place);
++	renderer->wideLatchMask = 0x1F & ~game->never;
++	renderer->wideLatchFrames = 1;
++}
++
 +const char* ydWideLoad(struct mCore* core) {
 +	static char what[64];
 +	const struct YdWidePatch* patch;
@@ -12175,6 +13779,10 @@ index 000000000..47b592c86
 +			memset(castle, 0, sizeof(castle));
 +			castleHeadCount = 0;
 +			GBAVideoWideMaps = maps;
++		} else {
++			board = core->board;
++			memset(camera, 0, sizeof(camera));
++			GBAVideoWideMaps = vramMaps;
 +		}
 +		snprintf(what, sizeof(what), "layers:%s", game->name);
 +		return what;
@@ -12201,7 +13809,7 @@ index 000000000..47b592c86
 +	}
 +	for (y = 0; y < 20; ++y) {
 +		for (x = 0; x < 30; x += 29) {
-+			const uint16_t entry = renderer->d.vram[(bg->screenBase >> 1) + ((y + (bg->y >> 3)) & 31) * 32 + ((x + (bg->x >> 3)) & 31)];
++			const uint16_t entry = renderer->d.vram[(bg->screenBase >> 1) + rowAt(bg, y + (bg->y >> 3)) + ((x + (bg->x >> 3)) & 31)];
 +			const uint32_t tile = bg->charBase + (entry & 0x3FF) * 32;
 +			for (n = 0; n < 16 && tile < 0x10000 && !renderer->d.vram[(tile >> 1) + n]; ++n);
 +			full += n < 16 && tile < 0x10000;
@@ -12217,7 +13825,7 @@ index 000000000..47b592c86
 +	int x, y;
 +	for (y = top; y < top + 21; ++y) {
 +		for (x = left; x < left + 31; ++x) {
-+			if (vram[(y & 31) * 32 + (x & 31)]) {
++			if (vram[rowAt(bg, y) + (x & 31)]) {
 +				return false;
 +			}
 +		}
@@ -12235,7 +13843,7 @@ index 000000000..47b592c86
 +		int full = 0;
 +		for (y = 0; y < 20; ++y) {
 +			const int x = side ? (bg->x + 236) >> 3 : (bg->x + 4) >> 3;
-+			const uint16_t entry = vram[(bg->screenBase >> 1) + ((y + ((bg->y + 4) >> 3)) & 31) * 32 + (x & 31)];
++			const uint16_t entry = vram[(bg->screenBase >> 1) + rowAt(bg, y + ((bg->y + 4) >> 3)) + (x & 31)];
 +			const uint32_t tile = (bg->charBase >> 1) + (entry & 0x3FF) * words;
 +			for (i = 0; i < words && tile + words <= 0x8000 && !vram[tile + i]; ++i);
 +			full += i < words && tile + words <= 0x8000;
@@ -12258,7 +13866,7 @@ index 000000000..47b592c86
 +	const int x = (int16_t) bg->fullX;
 +	uint32_t sum = bg->screenBase;
 +	int i;
-+	for (i = 0; i < 0x400; ++i) {
++	for (i = 0; i < (bg->size & 2 ? 0x800 : 0x400); ++i) {
 +		sum = sum * 31 + vram[i];
 +	}
 +	if (sum != seen[n].sum) {
@@ -12292,10 +13900,32 @@ index 000000000..47b592c86
 +	const struct GBAVideoSoftwareBackground* bg = &renderer->bg[n];
 +	const uint16_t* vram = &renderer->d.vram[bg->screenBase >> 1];
 +	const int left = (int16_t) bg->fullX >> 3, right = ((int16_t) bg->fullX + 239) >> 3;
++	const int top = (int16_t) bg->fullY >> 3;
 +	int x, y;
 +	for (y = 0; y < 32; ++y) {
 +		for (x = left - 6; x < left + 37; ++x) {
-+			const uint16_t entry = x >= left && x <= right ? vram[y * 32 + (x & 31)] : none;
++			const uint16_t entry = x >= left && x <= right ? vram[rowAt(bg, top + ((y - top) & 31)) + (x & 31)] : none;
++			uint16_t* at = &map[((x & 32) << 5) + y * 32 + (x & 31)];
++			if (*at != entry) {
++				*at = entry;
++				memset(renderer->scanlineDirty, 0xFF, sizeof(renderer->scanlineDirty));
++			}
++		}
++	}
++}
++
++/* The screen's own piece of a layer, and beside it its outermost columns mirrored: for one whose map isn't found (a
++ * sky, a haze) behind or before a level that is. Nothing the game didn't mean to be seen shows, and it moves on. */
++static void mirrored(struct GBAVideoSoftwareRenderer* renderer, int n, uint16_t* map) {
++	const struct GBAVideoSoftwareBackground* bg = &renderer->bg[n];
++	const uint16_t* vram = &renderer->d.vram[bg->screenBase >> 1];
++	const int left = (int16_t) bg->fullX >> 3, right = ((int16_t) bg->fullX + 239) >> 3;
++	const int top = (int16_t) bg->fullY >> 3;
++	int x, y;
++	for (y = 0; y < 32; ++y) {
++		for (x = left - 6; x < left + 37; ++x) {
++			const int from = x < left ? 2 * left - 1 - x : x > right ? 2 * right + 1 - x : x;
++			const uint16_t entry = vram[rowAt(bg, top + ((y - top) & 31)) + (from & 31)] ^ (from != x ? 0x400 : 0);
 +			uint16_t* at = &map[((x & 32) << 5) + y * 32 + (x & 31)];
 +			if (*at != entry) {
 +				*at = entry;
@@ -12383,18 +14013,88 @@ index 000000000..47b592c86
 +	}
 +}
 +
++static uint16_t vramEntry(const struct GBAVideoSoftwareRenderer* renderer, int n, int x, int y);
++
++/* A 512-pixel layer drawn only [past] columns from the screen's first: the two after it are what was there before; the
++ * last ones drawn again, mirrored. */
++static void lateSide(struct GBAVideoSoftwareRenderer* renderer, int n, int past) {
++	uint16_t* map = n ? renderer->d.wideMaps[n - 1] : renderer->d.wideMap0;
++	const int top = renderer->bg[n].y >> 3, known = (renderer->bg[n].x >> 3) + past;
++	int x, y;
++	for (y = top; y < top + 32; ++y) {
++		for (x = 0; x < 64; ++x) {
++			const int over = (x - known - 1) & 63;
++			const uint16_t entry = over < 4 ? vramEntry(renderer, n, known - over, y) ^ 0x400 : vramEntry(renderer, n, x, y);
++			uint16_t* to = &map[((x & 32) << 5) + (y & 31) * 32 + (x & 31)];
++			if (*to != entry) {
++				*to = entry;
++				memset(renderer->scanlineDirty, 0xFF, sizeof(renderer->scanlineDirty));
++			}
++		}
++	}
++}
++
++/* The rest of a found layer's map, off the screen by the scroll the frame begins with: where the game scrolls it elsewhere
++ * part way down (a score above, the track below) it is seen. What VRAM has, its columns past the screen mirrored. */
++static void restOf(struct GBAVideoSoftwareRenderer* renderer, int n) {
++	const struct GBAVideoSoftwareBackground* bg = &renderer->bg[n];
++	const uint16_t* vram = &renderer->d.vram[bg->screenBase >> 1];
++	uint16_t* map = n ? renderer->d.wideMaps[n - 1] : renderer->d.wideMap0;
++	const int left = (int16_t) bg->fullX >> 3, right = ((int16_t) bg->fullX + 239) >> 3, top = (int16_t) bg->fullY >> 3;
++	int x, y;
++	for (y = top; y < top + 32; ++y) {
++		for (x = left - 16; x < left + 48; ++x) {
++			if (y < top + 21 && x >= left - 6 && x < left + 37) {
++				continue;
++			}
++			uint16_t entry = vram[rowAt(bg, y) + (x & 31)];
++			if (y >= top + 21 && ((x < left && x >= left - 6) || (x > right && x < left + 37))) {
++				entry = vram[rowAt(bg, y) + ((x < left ? 2 * left - 1 - x : 2 * right + 1 - x) & 31)] ^ 0x400;
++			}
++			uint16_t* at = &map[((x & 32) << 5) + (y & 31) * 32 + (x & 31)];
++			if (*at != entry) {
++				*at = entry;
++				memset(renderer->scanlineDirty, 0xFF, sizeof(renderer->scanlineDirty));
++			}
++		}
++	}
++}
++
 +static void maps(struct GBAVideoSoftwareRenderer* renderer) {
-+	unsigned from = 0;
-+	bool whole = true, beside = false;
++	unsigned from = 0, found = 0, missing = 0;
++	bool beside = false;
 +	int n;
 +	GBAVideoWideStill = 0;
++	renderer->plainMiddle = true;
++#ifdef YDWIDE_DEBUG
++	ydWideWhy[0] = 0;
++#endif
 +	if (!game || !game->tile || !board || (renderer->dispcnt & 0x87) > 1 || covered(renderer)) {
 +		return;
 +	}
++	if (!memcmp(game->code, "B8K", 3) && !(renderer->dispcnt & 0x800)) {
++		return; /* (its games within the game, now and then taken for a level: a level has the sky, BG3) */
++	}
 +	bool dark[2][21];
 +	ends(renderer, dark);
++	/* the scene, and the layers found in it a frame ago: those are let off with less, or they'd come and go at the limit */
++	static unsigned foundBefore;
++	static uint32_t sceneBefore;
++	uint32_t scene = renderer->dispcnt & 0xF07;
++	for (n = 0; n < 4; ++n) {
++		scene = scene * 31 + (renderer->dispcnt & (0x100 << n) ? renderer->bg[n].screenBase + renderer->bg[n].charBase : 0);
++	}
++	if (scene != sceneBefore) {
++		sceneBefore = scene;
++		foundBefore = 0;
++	}
 +	for (n = 0; n < 4; ++n) {
 +		const struct GBAVideoSoftwareBackground* bg = &renderer->bg[n];
++		if ((renderer->dispcnt & (0x100 << n)) && (bg->size & 1) && !memcmp(game->code, "AJW", 3)) {
++			lateSide(renderer, n, 30);
++			from |= 1 << n;
++			continue;
++		}
 +		if (!(renderer->dispcnt & (0x100 << n)) || (game->never & (1 << n)) || (bg->size & 1) || ((renderer->dispcnt & 7) == 1 && n > 1)) {
 +			continue;
 +		}
@@ -12407,19 +14107,34 @@ index 000000000..47b592c86
 +		}
 +		for (y = top; y < top + 20; ++y) {
 +			for (x = left + 1; x < left + 30; ++x) {
-+				same += vram[(y & 31) * 32 + (x & 31)] == game->tile(board, n, x, y);
++				same += vram[rowAt(bg, y) + (x & 31)] == game->tile(board, n, x, y);
 +			}
 +		}
++		if (same < 20 * 29 * 3 / 4 && game->look == rowsLook && rows[n].stride && rows[n].start != ~0U && rowsAgree(renderer, n)) {
++			/* the map is right, only not where its rows begin (another level's): they begin somewhere unknown */
++			rows[n].start = ~0U;
++			rows[n].from = 0;
++			same = 0;
++			for (y = top; y < top + 20; ++y) {
++				for (x = left + 1; x < left + 30; ++x) {
++					same += vram[rowAt(bg, y) + (x & 31)] == game->tile(board, n, x, y);
++				}
++			}
++		}
++		if (game->look == exeLook && exeRoom(n)) {
++			same = rowsSame(renderer, n, 0);
++		}
 +		const bool round = (game->must & WHOLE) && loops(renderer, n);
-+		const bool held = game->look == rowsLook && rows[n].held;
-+		if (same < (held ? 20 * 29 / 2 : 20 * 29 * 3 / 4) || (n == 3 && game->tile == castleTile && castle[n].width == 8)) {
++		const bool held = (game->look == rowsLook && rows[n].held) || (game->look != exeLook && (foundBefore & (1 << n)));
++		if (same < (held ? 20 * 29 * 2 / 5 : 20 * 29 * 3 / 4) || (n == 3 && game->tile == castleTile && castle[n].width == 8)) {
 +			if ((game->must & WHOLE)) {
 +				const int none = edges(renderer, n) ? -1 : nothing(renderer, n);
 +				if (none >= 0) {
 +					bare(renderer, n, map, none);
 +					from |= 1 << n;
 +				} else if (!round) {
-+					whole = false;
++					missing |= 1 << n;
++					WHY(" bg%d:%d/580 stride%d", n, same, rows[n].stride);
 +				}
 +			} else if (n == 3 && game->tile == castleTile) {
 +				skyMap(renderer, map);
@@ -12429,10 +14144,14 @@ index 000000000..47b592c86
 +				const int none = game->start == EXE ? nothing(renderer, n) : 0;
 +				bare(renderer, n, map, none < 0 ? 0 : none);
 +				from |= 1 << n;
++			} else if (game->must & (1 << n)) {
++				missing |= 1 << n;
++				WHY(" bg%d:%d/580 at %d,%d v%04x %04x %04x m%04x %04x %04x", n, same, bg->fullX, bg->fullY, vram[((top+10)&31)*32+((left+10)&31)], vram[((top+18)&31)*32+((left+16)&31)], vram[((top+19)&31)*32+((left+16)&31)], game->tile(board,n,left+10,top+10), game->tile(board,n,left+16,top+18), game->tile(board,n,left+16,top+19));
 +			}
 +			continue;
 +		}
 +		from |= 1 << n;
++		found |= 1 << n;
 +		const int none = game->start == EXE ? nothing(renderer, n) : 0;
 +		int first = -0x8000, last = 0x7FFF, lone[2] = { 0, 0 };
 +		if (game->room && game->room(board, renderer, n, &first, &last)) {
@@ -12456,15 +14175,32 @@ index 000000000..47b592c86
 +			lone[0] = lone[0] || page;
 +			lone[1] = lone[1] || page;
 +		}
++		/* what is beyond a room: the map's nothing, where that is one (Mario Tennis' and Golf's is a pattern) */
++		int beyond = game->tile(board, n, -1, top + 2);
++		if (game->tile == goldenSun && !emptyTile(renderer, n, beyond)) {
++			beyond = nothing(renderer, n);
++		}
++		const int right = ((int16_t) bg->fullX + 239) >> 3;
 +		for (y = top; y < top + 21; ++y) {
++			/* a row the map hasn't got as the screen has it (the track over the stands): its own edges, mirrored */
++			bool own = true;
++			if (game->look == rowsLook && (bg->x > 7 || bg->y > 15)) { /* (one that stands at its corner is words: nothing beside them) */
++				int agree = 0;
++				for (x = left + 1; x < left + 30; ++x) {
++					agree += vram[rowAt(bg, y) + (x & 31)] == game->tile(board, n, x, y);
++				}
++				own = agree >= 18;
++			}
 +			for (x = left - 6; x < left + 37; ++x) {
-+				const bool shown = x >= left && x <= ((int16_t) bg->fullX + 239) >> 3;
++				const bool shown = x >= left && x <= right;
 +				/* past the room is another one: its outermost block again */
 +				uint16_t entry;
 +				if (shown) {
-+					entry = vram[(y & 31) * 32 + (x & 31)];
++					entry = vram[rowAt(bg, y) + (x & 31)];
++				} else if (!own) {
++					entry = vram[rowAt(bg, y) + ((x < left ? 2 * left - 1 - x : 2 * right + 1 - x) & 31)] ^ 0x400;
 +				} else if ((x < first && (lone[0] || dark[0][y - top])) || (x > last && (lone[1] || dark[1][y - top]))) {
-+					entry = game->tile(board, n, -1, y);
++					entry = beyond >= 0 ? beyond : game->tile(board, n, x < first ? first + (x & 1) : last - (~x & 1), y);
 +				} else {
 +					entry = game->tile(board, n, x < first ? first + (x & 1) : x > last ? last - (~x & 1) : x, y);
 +				}
@@ -12487,15 +14223,49 @@ index 000000000..47b592c86
 +			}
 +		}
 +	}
++	for (n = 0; n < 4; ++n) {
++		if (found & (1 << n)) {
++			restOf(renderer, n);
++		}
++	}
 +	/* the same scene lost for a frame or five (its VRAM behind a fast scroll): the sides as they were, the middle anew */
 +	static unsigned lastFrom;
 +	static uint32_t lastScene;
 +	static int lost;
-+	uint32_t scene = renderer->dispcnt & 0xF07;
-+	for (n = 0; n < 4; ++n) {
-+		scene = scene * 31 + (renderer->dispcnt & (0x100 << n) ? renderer->bg[n].screenBase + renderer->bg[n].charBase : 0);
++	foundBefore = found;
++	bool good = game->must ? found != 0 : from != 0;
++	/* (a layer that blinks, off every fifth frame, was the one the level was known by) */
++	static int since = 99;
++	since = good ? 0 : since < 99 ? since + 1 : 99;
++	good = good || ((game->must & WHOLE) && from && since <= 2);
++	/* a menu or a title: everything stands at 0, and not all of it is on a map (what is may be an empty layer) */
++	if (missing && ((game->must & WHOLE) || game->start == EXE)) {
++		bool stands = true;
++		for (n = 0; n < 4; ++n) {
++			stands = stands && (!(renderer->dispcnt & (0x100 << n)) || (!renderer->bg[n].x && !renderer->bg[n].y));
++		}
++		good = good && !stands;
 +	}
-+	bool good = from && whole && (from & game->must & 0xF) == (game->must & 0xF);
++	WHY(" %s from%x found%x missing%x must%x", good ? "ok" : "no", from, found, missing, game->must);
++	/* the layers that weren't found, beside one that was */
++	for (n = 0; n < 4 && good; ++n) {
++		if (missing & (1 << n)) {
++			uint16_t* map = n ? renderer->d.wideMaps[n - 1] : renderer->d.wideMap0;
++			bool front = false;
++			int m;
++			for (m = 0; m < 4; ++m) {
++				front = front || ((found & (1 << m)) && renderer->bg[n].priority * 4 + n < renderer->bg[m].priority * 4 + m);
++			}
++			/* (one that stands still before the level is the game's words and numbers: they end with its screen) */
++			const int none = front && !renderer->bg[n].x && !renderer->bg[n].y ? nothing(renderer, n) : -1;
++			if (none >= 0) {
++				bare(renderer, n, map, none);
++			} else {
++				mirrored(renderer, n, map);
++			}
++			from |= 1 << n;
++		}
++	}
 +	/* a room that ends with the screen: as it is, or someone waiting outside shows in the dark */
 +	if (game->start == MINISH && !beside) {
 +		good = false;
@@ -12510,10 +14280,11 @@ index 000000000..47b592c86
 +				const int left = (int16_t) renderer->bg[n].fullX >> 3, right = ((int16_t) renderer->bg[n].fullX + 239) >> 3;
 +				const uint16_t* vram = &renderer->d.vram[renderer->bg[n].screenBase >> 1];
 +				uint16_t* map = n ? renderer->d.wideMaps[n - 1] : renderer->d.wideMap0;
++				const int top = (int16_t) renderer->bg[n].fullY >> 3;
 +				int x, y;
 +				for (y = 0; y < 32; ++y) {
 +					for (x = left; x <= right; ++x) {
-+						map[((x & 32) << 5) + y * 32 + (x & 31)] = vram[y * 32 + (x & 31)];
++						map[((x & 32) << 5) + y * 32 + (x & 31)] = vram[rowAt(&renderer->bg[n], top + ((y - top) & 31)) + (x & 31)];
 +					}
 +				}
 +			}
@@ -12549,36 +14320,145 @@ index 000000000..47b592c86
 +}
 +
 +void ydWideFrame(struct mCore* core) {
-+	if (!game || game->tile) {
-+		return;
-+	}
++	(void) core; /* (all of it is done as the frame's first line is drawn: GBAVideoWideMaps) */
++}
++
++/* The sides of a frame that isn't wide (a menu, a title, a battle drawn for 240 pixels): the picture's own edges carried
++ * on, soft and dim, rather than two black bars that come and go with the level; and a change from one to the other goes
++ * over some frames. [width]: the columns of a side. */
++#define SOFT_STEPS 10
++#define CELL 4
++
++#ifdef COLOR_16_BIT /* (libretro's buffer: 5 6 5) */
++static uint32_t spread(mColor p) {
++	const uint32_t a = p & 0x1F, b = p >> 5 & 0x3F, c = p >> 11 & 0x1F;
++	return (a << 3 | a >> 2) | (b << 2 | b >> 4) << 8 | (c << 3 | c >> 2) << 16;
++}
++static mColor packed(uint32_t p) {
++	return (p >> 3 & 0x1F) | (p >> 10 & 0x3F) << 5 | (p >> 19 & 0x1F) << 11;
++}
++#else
++#define spread(P) ((P) & 0xFFFFFF)
++#define packed(P) ((P) | alpha)
++#endif
++
++void ydWideSides(struct mCore* core, mColor* pixels, size_t stride, int width) {
++	static uint32_t side[2][GBA_VIDEO_VERTICAL_PIXELS][32]; /* as last shown */
++	static int step; /* 0: the level's own; SOFT_STEPS: soft */
++	static const struct GBA* of;
 +	struct GBA* gba = core->board;
-+	struct GBAVideoRenderer* renderer = gba->video.renderer;
-+	const uint16_t dispcnt = gba->memory.io[GBA_REG(DISPCNT)];
-+	const int mode = dispcnt & 7;
-+	unsigned mask = 0x10;
-+	bool wide = false;
-+	int n;
-+	if ((dispcnt & 0x80) || mode > 1) {
++	struct GBAVideoSoftwareRenderer* renderer = (struct GBAVideoSoftwareRenderer*) gba->video.renderer;
++	uint32_t cell[2][GBA_VIDEO_VERTICAL_PIXELS / CELL + 1][32 / CELL + 2][3];
++	const int right = width + GBA_VIDEO_HORIZONTAL_PIXELS;
++	int s, x, y, c;
++	if (width <= 0 || width > 32) {
 +		return;
 +	}
-+	for (n = 0; n < 4; ++n) {
-+		if (!(dispcnt & (0x100 << n)) || (game->never & (1 << n)) || (mode == 1 && n >= 2)) {
-+			continue;
++	const uint32_t alpha = (uint32_t) pixels[width] & 0xFF000000; /* (32-bit pixels: as the picture's) */
++	(void) alpha;
++	renderer->sideFade = 0;
++	if (of != gba) {
++		of = gba;
++		step = 0;
++		memset(side, 0, sizeof(side));
++	}
++	bool wide = renderer->xOrigin > 0;
++	/* What the wide drawing made of the middle isn't what the game shows there (the renderer has put that right): the sides
++	 * are no better. A few pixels are a sprite or a far layer's line. */
++	if (wide && renderer->plainMiddle) {
++		int wrong = 0;
++		for (y = 0; y < GBA_VIDEO_VERTICAL_PIXELS; ++y) {
++			wrong += renderer->wideWrong[y];
 +		}
-+		mask |= 1 << n;
-+		wide = wide || (gba->memory.io[GBA_REG(BG0CNT) + n] & 0x4000);
++		wide = wrong < GBA_VIDEO_HORIZONTAL_PIXELS * GBA_VIDEO_VERTICAL_PIXELS / 25;
++	}
++	if (wide && !step) {
++		for (y = 0; y < GBA_VIDEO_VERTICAL_PIXELS; ++y) {
++			for (x = 0; x < width; ++x) {
++				side[0][y][x] = spread(pixels[y * stride + x]);
++				side[1][y][x] = spread(pixels[y * stride + right + x]);
++			}
++		}
++		return;
 +	}
 +	if (wide) {
-+		renderer->writeVideoRegister(renderer, GBA_REG_WIDECNT, 0xA500 | mask);
++		/* from the soft ones to the level's: what the renderer drew is needed again next frame */
++		--step;
++		for (y = 0; y < GBA_VIDEO_VERTICAL_PIXELS; ++y) {
++			for (s = 0; s < 2; ++s) {
++				mColor* row = &pixels[y * stride + (s ? right : 0)];
++				for (x = 0; x < width; ++x) {
++					const uint32_t real = spread(row[x]);
++					uint32_t mixed = 0;
++					for (c = 0; c < 24; c += 8) {
++						const int a = side[s][y][x] >> c & 0xFF, b = real >> c & 0xFF;
++						mixed |= (uint32_t) (b + (a - b) * step / (step + 1)) << c;
++					}
++					side[s][y][x] = mixed;
++					row[x] = packed(mixed);
++				}
++			}
++		}
++		memset(renderer->scanlineDirty, 0xFF, sizeof(renderer->scanlineDirty));
++		return;
++	}
++	const int cells = (width + CELL - 1) / CELL;
++	for (s = 0; s < 2; ++s) {
++		for (y = 0; y <= GBA_VIDEO_VERTICAL_PIXELS / CELL; ++y) {
++			for (x = 0; x < cells + 1; ++x) {
++				/* (from its edge inwards, each cell the mean of two across and two down) */
++				uint32_t sum[3] = { 0, 0, 0 };
++				int i, j, n = 0;
++				for (j = -CELL; j < CELL; j += 2) {
++					const int py = y * CELL + j < 0 ? 0 : y * CELL + j > 159 ? 159 : y * CELL + j;
++					for (i = -CELL; i < CELL; i += 2) {
++						const int in = x * CELL + i < 0 ? 0 : x * CELL + i;
++						const uint32_t p = spread(pixels[py * stride + (s ? right - 1 - in : width + in)]);
++						sum[0] += p & 0xFF;
++						sum[1] += p >> 8 & 0xFF;
++						sum[2] += p >> 16 & 0xFF;
++						++n;
++					}
++				}
++				for (c = 0; c < 3; ++c) {
++					cell[s][y][x][c] = sum[c] / n;
++				}
++			}
++		}
++	}
++	if (step < SOFT_STEPS) {
++		++step;
++	}
++	for (y = 0; y < GBA_VIDEO_VERTICAL_PIXELS; ++y) {
++		const int cy = y / CELL, fy = y % CELL;
++		for (s = 0; s < 2; ++s) {
++			for (x = 0; x < width; ++x) {
++				const int in = s ? x : width - 1 - x, cx = in / CELL, fx = in % CELL;
++				/* (dimmer the further out: 50 % beside the picture, 28 % at the edge) */
++				const int light = 128 - 56 * in / width;
++				uint32_t out = 0;
++				for (c = 0; c < 3; ++c) {
++					const int a = cell[s][cy][cx][c] * (CELL - fx) + cell[s][cy][cx + 1][c] * fx;
++					const int b = cell[s][cy + 1][cx][c] * (CELL - fx) + cell[s][cy + 1][cx + 1][c] * fx;
++					int v = (a * (CELL - fy) + b * fy) * light / (CELL * CELL * 256);
++					if (step < SOFT_STEPS) {
++						const int before = side[s][y][x] >> (c * 8) & 0xFF;
++						v = before + (v - before) / (SOFT_STEPS - step + 1);
++					}
++					out |= (uint32_t) v << (c * 8);
++				}
++				side[s][y][x] = out;
++				pixels[y * stride + (s ? right : 0) + x] = packed(out);
++			}
++		}
 +	}
 +}
 diff --git a/src/youdian/wide.h b/src/youdian/wide.h
 new file mode 100644
-index 000000000..93bd2fb6b
+index 000000000..621a85bad
 --- /dev/null
 +++ b/src/youdian/wide.h
-@@ -0,0 +1,15 @@
+@@ -0,0 +1,17 @@
 +/* 游典: GBA games in widescreen. See wide.c. */
 +#pragma once
 +#include <mgba/core/core.h>
@@ -12594,3 +14474,5 @@ index 000000000..93bd2fb6b
 +int ydWideExtra(void);
 +/* Before each frame */
 +void ydWideFrame(struct mCore* core);
++/* After each frame: the sides of one that isn't wide, in [pixels] (as the core's video buffer), [width] columns each */
++void ydWideSides(struct mCore* core, mColor* pixels, size_t stride, int width);
