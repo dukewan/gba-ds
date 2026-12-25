@@ -338,18 +338,26 @@ static bool mon_decode(const uint8_t* b, Mon* m) {
 	return true;
 }
 
-/* the leading whole Pokémon of a party of 6 at a; -1: one there but not whole */
-static int party_read(Emu* e, uint32_t a, int most, Mon* mons, uint32_t* key) {
+/* the leading whole Pokémon of a party of 6 at a; -1: one there but not whole (*whole, if asked: how many
+ * whole ones came before it) */
+static int party_read_whole(Emu* e, uint32_t a, int most, Mon* mons, uint32_t* key, int* whole) {
 	int n = 0;
+	if (whole) *whole = 0;
 	for (int i = 0; i < most; ++i) {
 		uint8_t raw[100];
 		read_bytes(e, a + i * 100, raw, 100);
 		if (!le32(raw) && !le32(raw + 4)) break; /* an empty slot */
-		if (!mon_decode(raw, &mons[i])) return -1;
+		if (!mon_decode(raw, &mons[i])) {
+			if (whole) *whole = n;
+			return -1;
+		}
 		for (int j = 0; j < 100; ++j) *key = (*key ^ raw[j]) * 16777619u;
 		++n;
 	}
 	return n;
+}
+static int party_read(Emu* e, uint32_t a, int most, Mon* mons, uint32_t* key) {
+	return party_read_whole(e, a, most, mons, key, NULL);
 }
 
 /* a battler in the battle (gBattleMons): its moves and their PP too */
@@ -1722,6 +1730,7 @@ const uint32_t* poke_live_view(Emu* e, const char* romPath) {
 	static uint32_t lastKey;
 	static bool have;
 	static unsigned frames;
+	static unsigned partial; /* frames in a row with a party slot that doesn't read whole */
 	hiValid = false;
 	if (!poke_supported(e->gameCode)) return NULL;
 	rom_scan(e);
@@ -1731,15 +1740,19 @@ const uint32_t* poke_live_view(Emu* e, const char* romPath) {
 	if (count < 1 || count > 6) return have = false, NULL;
 	Mon mons[6];
 	uint32_t key = 2166136261u;
-	int n = party_read(e, l->party, count, mons, &key);
-	/* a party being written (a switch, a new Pokémon): the last picture meanwhile; none yet: the logo */
-	if (n <= 0) {
-		if (n < 0 && have) {
-			hiValid = true;
-			return lo;
-		}
-		return have = false, NULL;
+	int whole = 0;
+	int n = party_read_whole(e, l->party, count, mons, &key, &whole);
+	/* a party being written (a switch, a new Pokémon): the last picture meanwhile; none yet: the logo. Only for a
+	 * moment (1.5 s): a slot that never reads whole had kept the last picture for good — the play time stopped,
+	 * nothing on the page changed again, a loaded state not shown (游典 q1216-15) — then the whole
+	 * ones before it, or the logo */
+	if (n < 0 && ++partial <= 90 && have) {
+		hiValid = true;
+		return lo;
 	}
+	if (n >= 0) partial = 0;
+	if (n < 0) n = whole;
+	if (n <= 0) return have = false, NULL;
 	animFrame = (++frames / 20) & 1;
 	/* in a battle: its page, and back to the page before once it's over */
 	bool inBattle = emu_read8(e, l->inBattle) & 2;
